@@ -8,11 +8,11 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/alihojaty/reliable-deposit-processor/pkg/config"
 	"github.com/alihojaty/reliable-deposit-processor/pkg/logger"
 	"github.com/alihojaty/reliable-deposit-processor/pkg/metricsx"
 	"github.com/alihojaty/reliable-deposit-processor/services/dashboard/internal/metrics"
@@ -26,8 +26,15 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	logLevel := getEnv("LOG_LEVEL", "info")
-	baseLog, err := logger.New(logLevel)
+	// Same configuration loader as every other service (secret files, DB URL construction, NATS
+	// credentials and validation); the dashboard used to parse these with its own diverging code.
+	cfg, err := config.Load()
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "Failed to load configuration: %v\n", err)
+		os.Exit(1)
+	}
+
+	baseLog, err := logger.New(cfg.LogLevel)
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "Failed to initialize logger: %v\n", err)
 		os.Exit(1)
@@ -41,40 +48,28 @@ func main() {
 		zap.String("instance_id", hostname),
 	)
 
-	natsURL := getEnv("NATS_URL", "nats://localhost:4222")
-	dbURL, err := resolveDatabaseURL()
-	if err != nil {
-		log.Fatal("Failed to resolve database configuration", zap.Error(err))
+	if cfg.APIKey == "" {
+		log.Fatal("API_KEY or API_KEY_FILE is required (the dashboard proxies to the gateway with it)")
 	}
-	apiKey, err := resolveAPIKey()
-	if err != nil {
-		log.Fatal("Failed to resolve API key configuration", zap.Error(err))
-	}
-	adminToken, err := resolveAdminToken()
-	if err != nil {
-		log.Fatal("Failed to resolve dashboard admin token", zap.Error(err))
-	}
-	if adminToken == "" {
-		log.Warn("DASHBOARD_ADMIN_TOKEN is not configured; interactive dashboard login is disabled and mutating actions are only reachable with an X-API-Key header")
-	}
-	natsOpts, err := resolveNATSAuth()
-	if err != nil {
-		log.Fatal("Failed to resolve NATS credentials", zap.Error(err))
-	}
-	port := getEnv("PORT", "8080")
-	metricsPort, err := strconv.Atoi(getEnv("METRICS_PORT", "9090"))
-	if err != nil || metricsPort <= 0 {
-		metricsPort = 9090
+	if cfg.DashboardAdminToken == "" {
+		log.Warn("DASHBOARD_ADMIN_TOKEN is not configured; interactive dashboard login is disabled and every endpoint except /healthz needs an X-API-Key header")
+	} else if len(cfg.DashboardAdminToken) < server.MinAdminTokenLength {
+		log.Fatal("Dashboard admin token is too short", zap.Int("min_length", server.MinAdminTokenLength))
 	}
 
-	nc := connectNATSWithRetry(ctx, natsURL, log, natsOpts...)
+	var natsOpts []nats.Option
+	if cfg.NatsUser != "" {
+		natsOpts = append(natsOpts, nats.UserInfo(cfg.NatsUser, cfg.NatsPassword))
+	}
+
+	nc := connectNATSWithRetry(ctx, cfg.NatsURL, log, natsOpts...)
 	if nc == nil {
 		return
 	}
 
 	var db *sql.DB
-	if dbURL != "" {
-		db, err = sql.Open("postgres", dbURL)
+	if cfg.DatabaseURL != "" {
+		db, err = sql.Open("postgres", cfg.DatabaseURL)
 		if err != nil {
 			log.Warn("DB open failed", zap.Error(err))
 		} else {
@@ -83,23 +78,23 @@ func main() {
 			db.SetConnMaxLifetime(5 * time.Minute)
 			db.SetConnMaxIdleTime(2 * time.Minute)
 		}
+	} else {
+		log.Warn("No database configured; ledger panels and reconciliation status stay empty")
 	}
 
-	dbName := getEnv("DB_NAME", "deposits_db")
-	promReg := metricsx.NewRegistry("dashboard", db, dbName)
+	promReg := metricsx.NewRegistry("dashboard", db, cfg.DBName)
 	dashMetrics := metrics.NewDashboardMetrics(promReg)
-	metricsSrv := metricsx.StartServer(metricsPort, promReg, log)
+	metricsSrv := metricsx.StartServer(cfg.MetricsPort, promReg, log)
 
-	gatewayURL := getEnv("GATEWAY_URL", "http://localhost:8081")
-
-	srv := server.NewDashboardServer(nc, db, gatewayURL, apiKey)
+	srv := server.NewDashboardServer(nc, db, cfg.GatewayURL, cfg.APIKey)
 	srv.SetMetrics(dashMetrics)
-	srv.SetAdminToken(adminToken)
-	if caFile := os.Getenv("GATEWAY_CA_FILE"); caFile != "" {
-		if err := srv.SetGatewayCA(caFile); err != nil {
+	srv.SetAdminToken(cfg.DashboardAdminToken)
+	srv.SetSimulationAllowed(cfg.AllowSimulatedDeposits)
+	if cfg.GatewayCAFile != "" {
+		if err := srv.SetGatewayCA(cfg.GatewayCAFile); err != nil {
 			log.Fatal("Failed to load GATEWAY_CA_FILE", zap.Error(err))
 		}
-	} else if strings.HasPrefix(gatewayURL, "https://") {
+	} else if strings.HasPrefix(cfg.GatewayURL, "https://") {
 		log.Warn("GATEWAY_URL is https but GATEWAY_CA_FILE is not set; the gateway certificate must chain to a system CA")
 	}
 	if err := srv.StartNATSListener(ctx); err != nil {
@@ -110,7 +105,7 @@ func main() {
 	srv.RegisterRoutes(mux)
 
 	httpServer := &http.Server{
-		Addr:              ":" + port,
+		Addr:              fmt.Sprintf(":%d", cfg.DashboardPort),
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
@@ -121,8 +116,8 @@ func main() {
 
 	go func() {
 		log.Info("Enterprise Cluster Dashboard listening",
-			zap.String("port", port),
-			zap.Int("metrics_port", metricsPort),
+			zap.Int("port", cfg.DashboardPort),
+			zap.Int("metrics_port", cfg.MetricsPort),
 		)
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatal("HTTP server error", zap.Error(err))
@@ -175,131 +170,9 @@ func connectNATSWithRetry(ctx context.Context, natsURL string, log *zap.Logger, 
 	}
 }
 
-func resolveAPIKey() (string, error) {
-	if file := os.Getenv("API_KEY_FILE"); file != "" {
-		b, err := os.ReadFile(file)
-		if err != nil {
-			return "", fmt.Errorf("reading API_KEY_FILE: %w", err)
-		}
-		key := strings.TrimSpace(string(b))
-		if key == "" {
-			return "", fmt.Errorf("API_KEY_FILE %s is empty", file)
-		}
-		return key, nil
-	}
-	if key := strings.TrimSpace(os.Getenv("API_KEY")); key != "" {
-		return key, nil
-	}
-	return "", fmt.Errorf("either API_KEY_FILE or API_KEY must be provided")
-}
-
-// resolveAdminToken reads DASHBOARD_ADMIN_TOKEN_FILE or DASHBOARD_ADMIN_TOKEN. An empty result
-// disables interactive login; a configured but short token is rejected.
-func resolveAdminToken() (string, error) {
-	token := strings.TrimSpace(os.Getenv("DASHBOARD_ADMIN_TOKEN"))
-	if file := os.Getenv("DASHBOARD_ADMIN_TOKEN_FILE"); file != "" {
-		b, err := os.ReadFile(file)
-		if err != nil {
-			return "", fmt.Errorf("reading DASHBOARD_ADMIN_TOKEN_FILE: %w", err)
-		}
-		token = strings.TrimSpace(string(b))
-		if token == "" {
-			return "", fmt.Errorf("DASHBOARD_ADMIN_TOKEN_FILE %s is empty", file)
-		}
-	}
-	if token != "" && len(token) < server.MinAdminTokenLength {
-		return "", fmt.Errorf("dashboard admin token must be at least %d characters", server.MinAdminTokenLength)
-	}
-	return token, nil
-}
-
-// resolveNATSAuth builds NATS username/password options from NATS_USER and
-// NATS_PASSWORD_FILE (or NATS_PASSWORD). It returns no options when NATS_USER is unset.
-func resolveNATSAuth() ([]nats.Option, error) {
-	user := strings.TrimSpace(os.Getenv("NATS_USER"))
-	password := os.Getenv("NATS_PASSWORD")
-	if file := os.Getenv("NATS_PASSWORD_FILE"); file != "" {
-		b, err := os.ReadFile(file)
-		if err != nil {
-			return nil, fmt.Errorf("reading NATS_PASSWORD_FILE: %w", err)
-		}
-		password = string(b)
-	}
-	password = strings.TrimSpace(password)
-
-	switch {
-	case user == "" && password == "":
-		return nil, nil
-	case user == "" || password == "":
-		return nil, fmt.Errorf("NATS_USER and NATS_PASSWORD(_FILE) must be configured together")
-	default:
-		return []nats.Option{nats.UserInfo(user, password)}, nil
-	}
-}
-
 func redactURL(raw string) string {
 	if u, err := url.Parse(raw); err == nil {
 		return u.Redacted()
 	}
 	return "<unparseable url>"
-}
-
-func resolveDatabaseURL() (string, error) {
-	if file := os.Getenv("DATABASE_URL_FILE"); file != "" {
-		b, err := os.ReadFile(file)
-		if err != nil {
-			return "", err
-		}
-		return strings.TrimSpace(string(b)), nil
-	}
-
-	dbPass := os.Getenv("POSTGRES_PASSWORD")
-	if passFile := os.Getenv("POSTGRES_PASSWORD_FILE"); passFile != "" {
-		b, err := os.ReadFile(passFile)
-		if err != nil {
-			return "", fmt.Errorf("reading POSTGRES_PASSWORD_FILE: %w", err)
-		}
-		dbPass = strings.TrimSpace(string(b))
-	}
-
-	rawURL := os.Getenv("DATABASE_URL")
-	if rawURL == "" && dbPass != "" {
-		host := getEnv("DB_HOST", "postgres")
-		port := getEnv("DB_PORT", "5432")
-		user := getEnv("DB_USER", "postgres")
-		name := getEnv("DB_NAME", "deposits_db")
-		query := url.Values{}
-		query.Set("sslmode", getEnv("DB_SSLMODE", "disable"))
-		if rootCert := os.Getenv("DB_SSLROOTCERT"); rootCert != "" {
-			query.Set("sslrootcert", rootCert)
-		}
-		u := &url.URL{
-			Scheme:   "postgres",
-			User:     url.UserPassword(user, dbPass),
-			Host:     fmt.Sprintf("%s:%s", host, port),
-			Path:     name,
-			RawQuery: query.Encode(),
-		}
-		return u.String(), nil
-	}
-
-	if rawURL != "" && dbPass != "" {
-		if parsed, err := url.Parse(rawURL); err == nil {
-			user := getEnv("DB_USER", "postgres")
-			if parsed.User != nil && parsed.User.Username() != "" {
-				user = parsed.User.Username()
-			}
-			parsed.User = url.UserPassword(user, dbPass)
-			return parsed.String(), nil
-		}
-	}
-
-	return rawURL, nil
-}
-
-func getEnv(key, fallback string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return fallback
 }

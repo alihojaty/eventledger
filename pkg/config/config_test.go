@@ -152,3 +152,41 @@ func TestLoad_DatabaseURLWithVerifyFullTLS(t *testing.T) {
 		t.Errorf("DatabaseURL = %q, want %q", cfg.DatabaseURL, want)
 	}
 }
+
+func TestLoad_RejectsInvalidValuesInsteadOfCorrectingThem(t *testing.T) {
+	cases := map[string]string{
+		"SETTLEMENT_INTERVAL": "0s",
+		"METRICS_PORT":        "70000",
+		"PORT":                "0",
+		"GRPC_MAX_ATTEMPTS":   "0",
+		"REQUEST_TIMEOUT":     "-1s",
+		"AUTH_FAILURE_RPS":    "-5",
+		"GATEWAY_URL":         "gateway:8081",
+	}
+	for key, value := range cases {
+		os.Clearenv()
+		t.Setenv(key, value)
+		if _, err := Load(); err == nil {
+			t.Errorf("%s=%s: expected a validation error", key, value)
+		}
+	}
+}
+
+func TestLoad_DashboardSettings(t *testing.T) {
+	os.Clearenv()
+	tokenFile := filepath.Join(t.TempDir(), "dashboard_admin_token")
+	if err := os.WriteFile(tokenFile, []byte("dashboard-admin-token-0123456789\n"), 0600); err != nil {
+		t.Fatalf("write token: %v", err)
+	}
+	t.Setenv("DASHBOARD_ADMIN_TOKEN_FILE", tokenFile)
+	t.Setenv("GATEWAY_URL", "https://gateway:8081")
+	t.Setenv("PORT", "18080")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.DashboardAdminToken != "dashboard-admin-token-0123456789" || cfg.DashboardPort != 18080 || cfg.GatewayURL != "https://gateway:8081" {
+		t.Fatalf("unexpected dashboard settings: token=%q port=%d url=%q", cfg.DashboardAdminToken, cfg.DashboardPort, cfg.GatewayURL)
+	}
+}

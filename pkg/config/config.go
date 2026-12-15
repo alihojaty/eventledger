@@ -77,6 +77,13 @@ type Config struct {
 	TLSCAFile   string `env:"TLS_CA_FILE"`
 
 	LogLevel string `env:"LOG_LEVEL" envDefault:"info"`
+
+	// Dashboard (it used to parse these with its own, diverging code).
+	DashboardPort           int    `env:"PORT" envDefault:"8080"`
+	DashboardAdminToken     string `env:"DASHBOARD_ADMIN_TOKEN"`
+	DashboardAdminTokenFile string `env:"DASHBOARD_ADMIN_TOKEN_FILE"`
+	GatewayURL              string `env:"GATEWAY_URL" envDefault:"http://localhost:8081"`
+	GatewayCAFile           string `env:"GATEWAY_CA_FILE"`
 }
 
 func Load() (*Config, error) {
@@ -133,6 +140,15 @@ func (c *Config) resolveSecrets() error {
 	c.NatsUser = strings.TrimSpace(c.NatsUser)
 	c.NatsPassword = strings.TrimSpace(c.NatsPassword)
 
+	if c.DashboardAdminTokenFile != "" {
+		val, err := ReadSecretFile(c.DashboardAdminTokenFile)
+		if err != nil {
+			return fmt.Errorf("reading DASHBOARD_ADMIN_TOKEN_FILE: %w", err)
+		}
+		c.DashboardAdminToken = val
+	}
+	c.DashboardAdminToken = strings.TrimSpace(c.DashboardAdminToken)
+
 	if c.DatabaseURL == "" && c.PostgresPassword != "" {
 		query := url.Values{}
 		query.Set("sslmode", c.DBSSLMode)
@@ -183,8 +199,39 @@ func (c *Config) validate() error {
 	if c.RetryInterval <= 0 {
 		return fmt.Errorf("RETRY_INTERVAL must be greater than 0, got %v", c.RetryInterval)
 	}
+	// A non-positive interval used to be silently replaced by 5s; a typo must fail loudly instead.
 	if c.SettlementInterval <= 0 {
-		c.SettlementInterval = 5 * time.Second
+		return fmt.Errorf("SETTLEMENT_INTERVAL must be greater than 0, got %v", c.SettlementInterval)
+	}
+	for name, port := range map[string]int{
+		"METRICS_PORT":          c.MetricsPort,
+		"DB_PORT":               c.DBPort,
+		"PUBLISHER_GRPC_PORT":   c.PublisherGRPCPort,
+		"PUBLISHER_HEALTH_PORT": c.PublisherHealthPort,
+		"GATEWAY_PORT":          c.GatewayPort,
+		"PORT":                  c.DashboardPort,
+	} {
+		if port < 1 || port > 65535 {
+			return fmt.Errorf("%s must be a TCP port between 1 and 65535, got %d", name, port)
+		}
+	}
+	if c.DNSRefreshInterval <= 0 {
+		return fmt.Errorf("DNS_REFRESH_INTERVAL must be greater than 0, got %v", c.DNSRefreshInterval)
+	}
+	if c.RequestTimeout <= 0 {
+		return fmt.Errorf("REQUEST_TIMEOUT must be greater than 0, got %v", c.RequestTimeout)
+	}
+	if c.GRPCMaxAttempts < 1 {
+		return fmt.Errorf("GRPC_MAX_ATTEMPTS must be at least 1, got %d", c.GRPCMaxAttempts)
+	}
+	if c.GRPCRetryBackoff < 0 {
+		return fmt.Errorf("GRPC_RETRY_BACKOFF cannot be negative, got %v", c.GRPCRetryBackoff)
+	}
+	if c.AuthFailureRPS < 0 || c.AuthFailureBurst < 0 {
+		return fmt.Errorf("AUTH_FAILURE_RPS and AUTH_FAILURE_BURST cannot be negative (0 disables the limit)")
+	}
+	if u, err := url.Parse(c.GatewayURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("GATEWAY_URL must be an http(s) URL, got %q", c.GatewayURL)
 	}
 	if c.ReconciliationInterval < 10*time.Second {
 		return fmt.Errorf("RECONCILIATION_INTERVAL must be at least 10s, got %v", c.ReconciliationInterval)
