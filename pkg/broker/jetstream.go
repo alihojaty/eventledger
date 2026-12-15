@@ -27,14 +27,16 @@ const (
 	DeduplicationWindow = 10 * time.Minute
 	DefaultAckWait      = 15 * time.Second
 
-	// Stream limits. Without them the streams grow until the NATS disk is full. DiscardNew makes a
-	// full stream reject new publishes (the gateway answers 503) instead of silently deleting the
-	// oldest, possibly still unconsumed, deposits. MaxAge must stay far above any expected consumer
-	// outage; consumer lag is alerted on long before it.
-	DepositsMaxAge   = 7 * 24 * time.Hour
-	DepositsMaxBytes = int64(20 << 30) // 20 GiB
-	DLQMaxAge        = 30 * 24 * time.Hour
-	DLQMaxBytes      = int64(2 << 30) // 2 GiB
+	// Stream retention. Without it the streams grow until the NATS disk is full. MaxAge must stay
+	// far above any expected consumer outage (consumer lag is alerted on long before it).
+	//
+	// No MaxBytes on purpose: JetStream reserves a stream's MaxBytes up front against the server's
+	// storage limit, so a byte cap larger than the free disk prevents the stream from being created
+	// at all. Total disk use is bounded by JetStream's own store limit (max_file_store, 75% of the
+	// disk by default); when it is reached publishes fail (503 at the gateway) instead of deleting
+	// unconsumed deposits.
+	DepositsMaxAge = 7 * 24 * time.Hour
+	DLQMaxAge      = 30 * 24 * time.Hour
 )
 
 type Broker interface {
@@ -203,7 +205,6 @@ func (b *NATSBroker) setupStreams(ctx context.Context) error {
 		Storage:    jetstream.FileStorage,
 		Duplicates: DeduplicationWindow,
 		MaxAge:     DepositsMaxAge,
-		MaxBytes:   DepositsMaxBytes,
 		Discard:    jetstream.DiscardNew,
 	})
 	if err != nil {
@@ -216,7 +217,6 @@ func (b *NATSBroker) setupStreams(ctx context.Context) error {
 		Storage:    jetstream.FileStorage,
 		Duplicates: DeduplicationWindow,
 		MaxAge:     DLQMaxAge,
-		MaxBytes:   DLQMaxBytes,
 		Discard:    jetstream.DiscardNew,
 	})
 	if err != nil {
