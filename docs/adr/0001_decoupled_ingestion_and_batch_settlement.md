@@ -45,7 +45,10 @@ We decoupled deposit persistence into a **Two-Phase Asynchronous Ledger Architec
 
 ### Phase B: Periodic Atomic Batch Settlement (`settle_pending_deposits`)
 
-* A background `SettlementWorker` in `services/depositor` runs every `SETTLEMENT_INTERVAL` (default $5\text{s}$, plus a final `StopAndFlush` pass on `SIGTERM`) and invokes the PL/pgSQL function `settle_pending_deposits(100000)`.
+* A background `SettlementWorker` in `services/depositor` runs every `SETTLEMENT_INTERVAL` (default $5\text{s}$, plus a final `StopAndFlush` pass on `SIGTERM`) and invokes the PL/pgSQL function `settle_pending_deposits(limit)`.
+  * The batch limit starts at $100{,}000$ rows. A batch that exceeds the 15s timeout is rolled back and retried at half the size, down to $1{,}000$.
+  * Once the backlog is drained, the limit doubles again.
+  * This keeps a large backlog on slow storage from timing out on every cycle.
 
 * Protected by a transaction-level advisory lock (`pg_advisory_xact_lock(778899)`) and a partial index (`WHERE is_settled = FALSE`), the function claims unsettled deposits via physical tuple ID (`ctid`) with `FOR UPDATE SKIP LOCKED`, transitions `is_settled = TRUE`, aggregates total amounts per `(user_id, currency)` sorted by `ORDER BY user_id ASC, currency ASC` (eliminating deadlock risk), and performs **at most one `UPSERT` per `(user_id, currency)` per settlement cycle** into `balances` and `ledger_settled_summary`.
 
@@ -65,7 +68,13 @@ We decoupled deposit persistence into a **Two-Phase Asynchronous Ledger Architec
 
    * Settlement atomicity is guaranteed because `UPDATE deposits SET is_settled = TRUE` and `INSERT INTO balances ... DO UPDATE` execute inside a single CTE statement within a single ACID transaction.
 
-4. **High-Efficiency HOT Updates:** Tuning `fillfactor = 75` on `deposits` and `fillfactor = 70` on `balances` allows both the `is_settled` (`FALSE` to `TRUE`) transition and the periodic balance update to occur as Heap-Only Tuple (HOT) updates on the same $8\text{KB}$ disk page.
+4. **HOT Updates for Balances (Corrected):**
+   * **`balances`:** with `fillfactor = 70`, the periodic balance update can be a Heap-Only Tuple (HOT) update, because no index covers `balance`.
+   * **`deposits`:** the `is_settled` (`FALSE` to `TRUE`) transition is **never** HOT. `is_settled` appears in the predicate of the partial index `idx_deposits_unsettled_pending`, and PostgreSQL treats predicate columns as indexed columns.
+     * Every settled row therefore gets a new tuple version and a new primary-key index entry. The old entries are reclaimed by autovacuum.
+     * `fillfactor = 75` still lets the new version stay on the same 8 KB page more often, which limits heap fragmentation.
+     * The BRIN index on `processed_at` (migration `000006`) is summarizing, so it does not add to this cost.
+   * An earlier version of this ADR claimed both updates were HOT. That was incorrect.
 
 ### What We Traded Off (Costs & Limitations)
 
@@ -73,4 +82,6 @@ We decoupled deposit persistence into a **Two-Phase Asynchronous Ledger Architec
 
 2. **Operational & Monitoring Complexity:** We must now monitor two separate stages—ingestion (`depositor_messages_total`, `depositor_ingest_batch_duration_seconds`) and settlement (`depositor_settlement_runs_total`, `depositor_settlement_last_success_timestamp_seconds`, and `pg_deposits_unsettled_pending_count`). If the settlement worker stalls, deposits accumulate in `is_settled = FALSE` state even though ingestion continues normally.
 
-3. **Reconciliation Semantics:** Ledger reconciliation queries must compare `balances.balance` against settled deposits (`WHERE is_settled = TRUE`) rather than all rows in `deposits`, while separately tracking pending unsettled rows (`WHERE is_settled = FALSE`).
+3. **Reconciliation Semantics:** Ledger reconciliation must compare `balances.balance` against settled deposits (`WHERE is_settled = TRUE`) rather than all rows in `deposits`, while separately tracking pending unsettled rows (`WHERE is_settled = FALSE`).
+   * Comparing `balances` with `ledger_settled_summary` is **not** a reconciliation: both tables are written by the same settlement statement, so that comparison cannot fail.
+   * The depositor therefore runs `run_ledger_reconciliation()` (migration `000005`) every `RECONCILIATION_INTERVAL`. It recomputes every wallet from `SUM(deposits.amount)` on one snapshot, stores the result in `ledger_reconciliation_runs`, and the `LedgerDiscrepancy` alert fires on any mismatch.

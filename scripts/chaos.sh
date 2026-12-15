@@ -122,6 +122,21 @@ restart_one_depositor() {
     sample_cluster_state
 }
 
+# Infrastructure chaos (opt-in with CHAOS_INFRA=1): restart the single NATS or Postgres task while
+# load is running. The system must still end with every deposit settled exactly once: the gateway
+# answers 503 during the outage, loadgen retries with the same Idempotency-Key, depositors NAK and
+# retry with backoff, and nothing acknowledged may be lost.
+restart_infra_service() {
+    local svc="${STACK_NAME}_$1"
+    log_event "ACTION=RESTART_INFRA service=${svc}"
+    if docker service update --force --detach "${svc}" >/dev/null 2>&1; then
+        log_event "COMPLETED=RESTART_INFRA service=${svc}"
+    else
+        log_event "FAILED=RESTART_INFRA service=${svc}"
+    fi
+    sample_cluster_state
+}
+
 sleep_adaptive_chaos_window() {
     local sleep_range=$(( MAX_SLEEP_SECONDS - MIN_SLEEP_SECONDS + 1 ))
     local delay=$(( (RANDOM % sleep_range) + MIN_SLEEP_SECONDS ))
@@ -159,6 +174,14 @@ restart_one_depositor
 random_scale_publisher
 sleep_adaptive_chaos_window
 kill_one_publisher "2/2"
+
+if [[ "${CHAOS_INFRA:-0}" == "1" ]]; then
+    # Cycle 5/6: broker and database outages under load.
+    sleep_adaptive_chaos_window
+    restart_infra_service nats
+    sleep_adaptive_chaos_window
+    restart_infra_service postgres
+fi
 
 while pgrep -f "cmd/loadgen|bin/loadgen" >/dev/null 2>&1; do
     sleep_adaptive_chaos_window

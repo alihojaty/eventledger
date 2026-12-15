@@ -59,11 +59,16 @@ while true; do
         INGEST_STALL_TICKS=0
     fi
 
+    # A stalled settlement is a failure of the system under test. This script used to call
+    # settle_pending_deposits() itself here, which made a broken settlement worker look healthy.
     if [[ "$SETTLED_COUNT" == "$LAST_SETTLED" && "$INGESTED_COUNT" != "$SETTLED_COUNT" ]]; then
         STALL_TICKS=$(( STALL_TICKS + 1 ))
-        if (( STALL_TICKS >= 6 )); then
-            docker exec -i "$PG_CONTAINER" psql -U postgres -d deposits_db -tAc "SELECT settle_pending_deposits(250000);" >/dev/null || true
-            STALL_TICKS=0
+        if (( STALL_TICKS >= 60 )); then
+            OLDEST="$(docker exec -i "$PG_CONTAINER" psql -U postgres -d deposits_db -tAc \
+                "SELECT COALESCE(EXTRACT(EPOCH FROM now() - MIN(processed_at))::INT, 0) FROM deposits WHERE NOT is_settled;" | tr -d '[:space:]')"
+            echo "ERROR: Settlement has not progressed for 120s (settled ${SETTLED_COUNT}/${INGESTED_COUNT}, oldest unsettled deposit ${OLDEST}s old)."
+            echo "       Check the depositor logs for settle_pending_deposits errors; the SettlementStalled alert should be firing."
+            exit 1
         fi
     else
         STALL_TICKS=0

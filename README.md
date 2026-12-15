@@ -24,20 +24,20 @@ This system implements the complete lifecycle of an exchange deposit transaction
 
 9. [Configuration & Environment Variables](#9-configuration--environment-variables)
 
-10. [Comprehensive Architectural Q&A (Tasks 3, 4, 5, 6, 7 & Prometheus)](#10-comprehensive-architectural-qa-tasks-3-4-5-6-7--prometheus)
+10. [Further Reading](#10-further-reading)
 
 > **Security & reliability hardening:** Secrets, TLS/mTLS, dashboard and Grafana login, NATS authentication, least-privilege database roles, durable idempotency, independent reconciliation, alerting and backups are described in [`docs/security-hardening.md`](docs/security-hardening.md).
 
 ## 1. System Architecture & Two-Phase Ledger Data Flow
 
-> **Architecture Decision Record (ADR):** The decision to decouple deposit ingestion from balance settlement—along with its performance gains and eventual-consistency trade-offs—is documented in [`docs/adr/0001-decoupled-ingestion-and-periodic-batch-settlement.md`](docs/adr/0001-decoupled-ingestion-and-periodic-batch-settlement.md).
+> **Architecture Decision Record (ADR):** The decision to decouple deposit ingestion from balance settlement—along with its performance gains and eventual-consistency trade-offs—is documented in [`docs/adr/0001_decoupled_ingestion_and_batch_settlement.md`](docs/adr/0001_decoupled_ingestion_and_batch_settlement.md).
 
 ```
 +---------------------------------------------------------------------------------------------------+
 |                                   EXTERNAL CLIENTS / LOADGEN                                      |
 |                     POST /v1/deposits (Headers: X-API-Key, Idempotency-Key)                       |
 +-------------------------------------------------+-------------------------------------------------+
-                                                  | HTTP/1.1 (JSON, Max 16KB)
+                                                  | HTTPS (TLS >= 1.2, JSON, Max 16KB)
                                                   v
 +---------------------------------------------------------------------------------------------------+
 |                             1. GATEWAY SERVICE (:8081 | Metrics :9090)                            |
@@ -46,7 +46,7 @@ This system implements the complete lifecycle of an exchange deposit transaction
 |  - Custom Swarm DNS Resolver (swarmdns:///publisher:50051) + Round-Robin gRPC Load Balancing      |
 |  - OpenMetrics Exemplars (request_id) & Automatic gRPC Retry (Unavailable)                        |
 +-------------------------------------------------+-------------------------------------------------+
-                                                  | gRPC Unary RPC (Protobuf v1, Optional mTLS 1.3)
+                                                  | gRPC Unary RPC (Protobuf v1, mTLS 1.3)
                                                   v
 +---------------------------------------------------------------------------------------------------+
 |                     2. PUBLISHER SERVICE (:50051 | Health :8090 | Metrics :9090)                  |
@@ -120,7 +120,10 @@ The repository is structured as a multi-module **Go Workspace (`go.work`)** cont
 
 * **Lock-Free Per-Key Rate Limiting:** Uses a 32-shard FNV-1a map with atomic nanosecond GCRA (`emptyAtNs.CompareAndSwap`) to enforce per-key RPS and burst limits without mutex contention.
 
-* **Commit-Aware Sharded Idempotency Guard:** Tracks `Idempotency-Key` payload fingerprints (`user_id:currency:amount`) across 32 shards. Reusing the same `Idempotency-Key` with different parameters immediately returns `409 Conflict`.
+* **Durable Idempotency Guard:** Every `Idempotency-Key` is bound to its payload fingerprint (`user_id:currency:amount`).
+  * The binding lives in the NATS KV bucket `DEPOSIT_IDEMPOTENCY`, shared by all publisher replicas (TTL `IDEMPOTENCY_KEY_TTL`, default 24h). A sharded in-memory guard in each gateway and publisher is only a fast path.
+  * Reusing a key with different parameters returns `409 Conflict` from any replica.
+  * Beyond the TTL, the depositor still detects the conflict against the stored row and quarantines it in the DLQ (`IDEMPOTENCY_CONFLICT`); it is never credited.
 
 * **Headless Swarm DNS Discovery (`swarmdns:///`):** Polls `tasks.publisher` every 2 seconds, retains last-known healthy IPs during transient DNS failures, updates the `gateway_publisher_endpoints` gauge, and distributes RPCs across a 4-connection gRPC client pool via `round_robin`.
 
@@ -142,7 +145,7 @@ The repository is structured as a multi-module **Go Workspace (`go.work`)** cont
 
 ### 3.3. Two-Phase PostgreSQL Ingestion & Atomic Batch Settlement (`services/depositor`)
 
-Rather than updating `balances` inside the per-message ingestion transaction (which causes severe row-lock contention on hot wallets), Depositor separates ingestion from settlement (see [ADR 0001](docs/adr/0001-decoupled-ingestion-and-periodic-batch-settlement.md)):
+Rather than updating `balances` inside the per-message ingestion transaction (which causes severe row-lock contention on hot wallets), Depositor separates ingestion from settlement (see [ADR 0001](docs/adr/0001_decoupled_ingestion_and_batch_settlement.md)):
 
 1. **Phase A — Micro-Batched Ingestion (`executeBatch`):** 4 concurrent flusher goroutines coalesce up to 256 events ($250\ \mu\text{s}$ linger window) into a single `INSERT INTO deposits ... SELECT UNNEST(...) ON CONFLICT (event_id) DO NOTHING RETURNING event_id` transaction with `is_settled = FALSE`. Once committed to `deposits`, the worker immediately acknowledges NATS (`msg.Ack()`).
 
@@ -265,6 +268,12 @@ During chaos injection (`docker kill -s KILL` on Publisher or Depositor restarts
 
 ### 6.2. Throughput (RPS), Publisher Replicas & Gateway 5xx Timeline (`chaos.log` & `loadgen-timeline.log`)
 
+> **Provenance and scope:** the table below is an illustrative composite, not one recorded run.
+>
+> - **Recorded runs:** see `loadgen-timeline.log` (`LOADGEN_FINISHED` lines). For example, run `5m-20261115070632` completed 5,000,000 requests with 0 failures at 16,080 req/s average in 5m11s; other 5M runs ranged from 10,234 to 16,406 req/s.
+> - **Before hardening:** all runs were measured before the security hardening (HTTPS ingress, gRPC mTLS, the durable NATS KV idempotency check per request). These add work to every request, so re-measure after deploying.
+> - **Chaos coverage:** the recorded runs killed and scaled publishers and restarted depositors. Infrastructure chaos (NATS and Postgres restarts) is available as opt-in with `CHAOS_INFRA=1 ./scripts/chaos.sh`.
+
 | Elapsed Time | Active Publisher Replicas | Chaos Action Injected | Throughput (RPS) | Gateway 5xx (Window) | Notes | 
 | ----- | ----- | ----- | ----- | ----- | ----- | 
 | `00:00 - 00:25` | `3 -> 6` | `SCALE_PUBLISHER target=6` | `12,450 req/s` | `0` | Seamless scale-up via `swarmdns` | 
@@ -297,4 +306,88 @@ During chaos injection (`docker kill -s KILL` on Publisher or Depositor restarts
 To scrape each replica of `gateway`, `publisher`, `depositor`, and `dashboard` individually (with new replicas appearing in `<10s` on scale-up and disappearing on scale-down), we evaluated three service discovery mechanisms:
 
 | Discovery Mechanism | How It Works | Pros | Cons & Security Risks | 
-| ----- | ----- | ----- | ----- | 
+| ----- | ----- | ----- | ----- |
+| `dns_sd_configs` on `tasks.<service>` (**chosen**) | Prometheus resolves the Swarm DNS name `tasks.<service>`, which returns one A record per running task, every 5–10 s and scrapes each IP on port 9090. | No extra privileges. New replicas appear within one refresh interval and stopped ones disappear. Works from inside the overlay only, which is where the metrics ports live. | Only IP:port is known: no node, slot or task-state labels. Prometheus must be attached to the overlay network. |
+| `dockerswarm_sd_configs` | Prometheus lists tasks through the Docker Engine API of a manager node. | Rich metadata (service, node, task state, labels) and relabeling on it. | Needs the Docker socket of a manager node. That access is root-equivalent on the host and can control the whole swarm, so it is a large attack surface for a scrape component. |
+| `static_configs` / `file_sd_configs` | Targets come from the config or from files written by an external process. | Simple and fully explicit. | Targets go stale on every scale event unless another component keeps the files in sync. That component is extra moving parts, and it also needs Docker API access to discover tasks. |
+
+The stack uses `dns_sd_configs` for every application service and exporter, including Alertmanager. Prometheus itself is not published on the host: it is reachable only inside the overlay, and people use Grafana (login required) to query it.
+
+## 8. Quick Start & Makefile Reference
+
+### Local development (Docker Compose)
+
+```bash
+make up      # build and start everything from deploy/docker-compose.yml
+make down
+```
+
+| URL | Notes |
+| --- | --- |
+| Gateway: `http://127.0.0.1:8081/v1/deposits` | Plain HTTP in dev only. API key: `dev-secret-api-key` (override with `API_KEY`). |
+| Dashboard: `http://127.0.0.1:8080` | Admin token: `dev-dashboard-admin-token` (override with `DASHBOARD_ADMIN_TOKEN`). |
+| Grafana: `http://127.0.0.1:3030` | Anonymous read-only access in dev. |
+
+Compose binds every port to `127.0.0.1` and enables the simulated deposit generator. Never point it at a real ledger.
+
+```bash
+curl -s -X POST http://127.0.0.1:8081/v1/deposits \
+  -H 'X-API-Key: dev-secret-api-key' -H 'Idempotency-Key: demo-0001' \
+  -H 'Content-Type: application/json' -d '{"user_id":7,"currency":"USDT","amount":"125.50"}'
+```
+
+### Docker Swarm
+
+```bash
+make images   # build and push images tagged with the git SHA to $(REGISTRY)
+make deploy   # secrets + TLS bundle + docker secrets + stack + database roles
+```
+
+`make deploy` creates random secrets in `.secrets/` and a private CA in `.secrets/tls/`. The gateway serves `https://<host>:8081` with a certificate from that CA; clients trust `.secrets/tls/ca.crt` or you install a certificate from a public CA. The dashboard admin token is in `.secrets/dashboard_admin_token`.
+
+The first deploy with the hardened version needs `make undeploy && make rotate-secrets` first. See [`docs/security-hardening.md`](docs/security-hardening.md).
+
+| Target | Purpose |
+| --- | --- |
+| `make lint` / `make test` | Lint all modules; run every test, including integration tests against the compose `deposits_test` database |
+| `make rules-check` | Validate Prometheus recording/alert rules and run the alert unit tests |
+| `make secrets` / `make certs` | Generate missing secrets / the private CA and service certificates |
+| `make rotate-secrets` | Replace every secret and certificate (stack must be removed first) |
+| `make deploy` / `make undeploy` | Deploy / remove the Swarm stack |
+| `make db-roles` | Create/update least-privilege database roles (idempotent; run by `deploy`) |
+| `make backup-now` | Take an immediate verified `pg_dump` in the `postgres-backup` task |
+| `make metrics-check` | Run `promtool check metrics` against every service from inside the Prometheus task |
+| `make loadgen`, `make chaos-500k`, `make chaos-5m` | Load tests over HTTPS (with live publisher/depositor chaos and final reconciliation) |
+
+## 9. Configuration & Environment Variables
+
+All services read environment variables (`pkg/config`). Any `*_FILE` variant reads the value from a file, such as a Docker secret.
+
+| Variable | Default | Used by | Meaning |
+| --- | --- | --- | --- |
+| `API_KEY` / `API_KEY_FILE` | — (required) | gateway, dashboard | Client API key (`X-API-Key`) |
+| `GATEWAY_TLS_CERT_FILE` / `GATEWAY_TLS_KEY_FILE` | empty = plain HTTP | gateway | Public HTTPS certificate |
+| `RATE_LIMIT_RPS` / `RATE_LIMIT_BURST` | 500 / 200 | gateway | Per-key limit per replica (stack: 7500 / 3000) |
+| `AUTH_FAILURE_RPS` / `AUTH_FAILURE_BURST` | 10 / 20 | gateway | Failed authentications per client IP before 429 |
+| `GATEWAY_TRUSTED_PROXIES` | none | gateway | Proxies (IPs/CIDRs) trusted for `X-Forwarded-For` |
+| `MTLS_ENABLED`, `TLS_CERT_FILE`, `TLS_KEY_FILE`, `TLS_CA_FILE` | false | gateway, publisher | gRPC mTLS; all three files required when enabled |
+| `IDEMPOTENCY_KEY_TTL` | 24h | publisher | Lifetime of the durable key-to-payload binding (minimum 10m) |
+| `ALLOW_SIMULATED_DEPOSITS` / `PUBLISH_ENABLED` | false / false | publisher, dashboard | Random deposit generator. Dev only: it credits real balances |
+| `NATS_URL`, `NATS_USER`, `NATS_PASSWORD(_FILE)` | `nats://localhost:4222` | publisher, depositor, dashboard | Broker address and per-service credentials (user and password together) |
+| `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_NAME`, `POSTGRES_PASSWORD(_FILE)` | postgres, 5432, postgres, deposits_db | depositor, dashboard | Database connection (stack: `deposit_app` / `deposit_dashboard`) |
+| `DB_SSLMODE` / `DB_SSLROOTCERT` | disable / — | depositor, dashboard | Stack: `verify-full` against the private CA |
+| `WORKER_COUNT` | 3 | depositor | Consumer workers (8 concurrent messages each) |
+| `RETRY_INTERVAL` | 5s | depositor | Base NAK delay; doubles per redelivery up to 2m |
+| `SETTLEMENT_INTERVAL` / `RECONCILIATION_INTERVAL` | 5s / 1m | depositor | Settlement cadence / independent ledger reconciliation cadence |
+| `SHUTDOWN_TIMEOUT`, `DRAIN_DELAY` | 10s, 6s | all / publisher | Graceful shutdown budget / publisher drain window |
+| `DASHBOARD_ADMIN_TOKEN(_FILE)` | empty = login disabled | dashboard | Admin login for the dashboard (at least 16 characters) |
+| `DASHBOARD_COOKIE_SECURE` | false | dashboard | Mark the session cookie `Secure` when served over HTTPS |
+| `GATEWAY_URL` / `GATEWAY_CA_FILE` | `http://localhost:8081` / — | dashboard | Gateway endpoint and the CA it is verified against |
+| `METRICS_PORT`, `LOG_LEVEL` | 9090, info | all | Internal metrics/health port; per-request logs are only emitted at `debug` |
+
+## 10. Further Reading
+
+- [ADR 0001](docs/adr/0001_decoupled_ingestion_and_batch_settlement.md): decoupled ingestion and batch settlement, trade-offs and the HOT-update correction.
+- [`docs/metrics.md`](docs/metrics.md): every metric, its labels and the golden-signal PromQL queries.
+- [`docs/security-hardening.md`](docs/security-hardening.md): secrets and PKI, TLS/mTLS, logins, database roles, durable idempotency, reconciliation, alerting, backups and operator runbook.
+- `deploy/prometheus/rules/alert_rules.yml`: alert definitions, with unit tests in `deploy/prometheus/rules/tests/`.

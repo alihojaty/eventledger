@@ -1,4 +1,4 @@
-# Security and Reliability Hardening (Audit Findings C1–C5, H1–H10)
+# Security and Reliability Hardening (Audit Findings: Critical, High and Medium)
 
 This document explains how to operate the fixes for the critical (C) and high-severity (H) audit findings.
 
@@ -144,3 +144,18 @@ Still operator work (not solvable inside a single-node stack):
 - **`000005`:** adds the independent reconciliation.
 
 A database that ran the original `000002` on top of legacy data may already be double-credited. The first reconciliation run reports it as a discrepancy.
+
+## Medium-severity fixes: operational notes
+
+- **Read access needs credentials.** Dashboard `GET /api/stats` (balances, deposits, DLQ payloads) requires an admin session or `X-API-Key`; responses are cached for 1 s. Gateway `GET /stats` requires `X-API-Key`. `chaos.sh` and `verify_phase3.sh` read the key from `.secrets/api_key`.
+- **Graceful shutdown:** the depositor drains consumers, then stops intake. Late messages are NAKed for immediate redelivery, and in-flight messages finish before NATS and Postgres close.
+- **Poison rows:** a deposit the database rejects permanently (data or constraint error) no longer blocks its batch. It is dead-lettered as `PERSISTENCE_REJECTED`.
+- **Transient failures:** retried with exponential backoff (5 s doubling up to 2 min), without data loss.
+- **Settlement:** batches shrink automatically after timeouts (100k down to 1k rows) and grow back once the backlog is drained.
+- **Health checks:** the depositor container healthcheck (`/healthz` on the metrics port) fails only when the settlement loop is stuck, never because of a NATS or Postgres outage. A publisher that received SIGTERM can no longer be marked ready again by a concurrent NATS status update.
+- **Logs:** per-request and per-message success lines are `debug` and carry IDs only (no amounts or user IDs). Set `LOG_LEVEL=debug` temporarily for request tracing.
+- **Dashboard UI:**
+  - Third-party scripts are version-pinned with Subresource Integrity (the Tailwind Play CDN is version-pinned only), and the page sends a Content-Security-Policy.
+  - "Recent deposits" are ordered by `processed_at`, using the BRIN index from migration `000006`.
+- **Images:** pinned by digest where known (postgres, nats, prometheus, grafana, golang, alpine, registry). Record digests for nats-exporter, postgres-exporter and alertmanager when you pull them. The GitHub release job scans every image with Trivy before pushing.
+- **Infrastructure chaos:** `CHAOS_INFRA=1 ./scripts/chaos.sh` also restarts NATS and Postgres under load. `verify_phase3.sh` now fails when settlement stalls, instead of running settlement itself.
