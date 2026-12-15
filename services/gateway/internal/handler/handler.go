@@ -378,8 +378,9 @@ func (h *GatewayHandler) requestIDMetricsAndLoggerMiddleware() gin.HandlerFunc {
 			obs.Observe(duration.Seconds())
 		}
 
-		if h.logger.Core().Enabled(zapcore.InfoLevel) {
-			h.logger.Info("HTTP request processed",
+		// Per-request access log at Debug; failures are logged separately at Warn.
+		if h.logger.Core().Enabled(zapcore.DebugLevel) {
+			h.logger.Debug("HTTP request processed",
 				zap.String("request_id", reqID),
 				zap.String("method", method),
 				zap.String("route", route),
@@ -657,8 +658,8 @@ func (h *GatewayHandler) handleCreateDeposit(c *gin.Context) {
 		h.metrics.RecordDepositResult(metrics.ResultAccepted)
 	}
 
-	if h.logger.Core().Enabled(zapcore.InfoLevel) {
-		h.logger.Info("Deposit accepted by publisher",
+	if h.logger.Core().Enabled(zapcore.DebugLevel) {
+		h.logger.Debug("Deposit accepted by publisher",
 			zap.String("request_id", reqID),
 			zap.String("event_id", validatedEvent.EventID),
 			zap.Uint64("stream_sequence", grpcResp.GetStreamSequence()),

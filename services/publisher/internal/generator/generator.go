@@ -138,11 +138,8 @@ func (p *Publisher) publishNextSimulatedEvent(ctx context.Context) {
 		cancel()
 
 		if pubErr == nil {
-			p.logger.Info("Deposit event published successfully",
+			p.logger.Debug("Deposit event published successfully",
 				zap.String("event_id", event.EventID),
-				zap.Int("user_id", event.UserID),
-				zap.String("currency", event.Currency),
-				zap.String("amount", event.Amount.String()),
 				zap.Uint64("sequence", ack.Sequence),
 				zap.Bool("duplicate", ack.Duplicate),
 			)

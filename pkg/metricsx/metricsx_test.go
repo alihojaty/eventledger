@@ -2,9 +2,11 @@ package metricsx
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -53,4 +55,28 @@ func TestStartServer_CleanShutdown(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	srv.Shutdown(ctx)
+}
+
+func TestStartServer_HealthCheckOption(t *testing.T) {
+	var failing atomic.Bool
+	srv := StartServer(0, prometheus.NewRegistry(), nil, WithHealthCheck(func() error {
+		if failing.Load() {
+			return errors.New("settlement loop stuck")
+		}
+		return nil
+	}))
+	defer srv.Shutdown(context.Background())
+
+	handler := srv.httpSrv.Handler
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("healthy check: expected 200, got %d", rec.Code)
+	}
+	failing.Store(true)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "settlement loop stuck") {
+		t.Fatalf("failing check: expected 503 with the reason, got %d %q", rec.Code, rec.Body.String())
+	}
 }

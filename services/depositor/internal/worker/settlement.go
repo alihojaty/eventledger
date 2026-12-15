@@ -2,7 +2,9 @@ package worker
 
 import (
 	"context"
+	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -25,6 +27,35 @@ type SettlementWorker struct {
 	stopCh   chan struct{}
 	stopOnce sync.Once
 	wg       sync.WaitGroup
+
+	// Liveness bookkeeping (unix nanoseconds): when the current cycle started (0 = idle) and when
+	// the last cycle finished, successfully or not.
+	cycleStartedNs  atomic.Int64
+	lastCycleDoneNs atomic.Int64
+}
+
+// maxSettlementCycle bounds one cycle including adaptive retries (8 halvings x 15s timeout).
+const maxSettlementCycle = 5 * time.Minute
+
+// Liveness reports an error when the settlement loop is stuck: no cycle has finished for three
+// intervals and no cycle is in progress, or the running cycle exceeds maxSettlementCycle. Failing
+// dependencies do not make it unhealthy (a cycle that errors still finishes), so a database or NATS
+// outage does not cause restart loops.
+func (sw *SettlementWorker) Liveness(now time.Time) error {
+	lastDone := sw.lastCycleDoneNs.Load()
+	if lastDone == 0 {
+		return nil // not started yet (still connecting to NATS/Postgres at startup)
+	}
+	if started := sw.cycleStartedNs.Load(); started != 0 {
+		if running := now.Sub(time.Unix(0, started)); running > maxSettlementCycle {
+			return fmt.Errorf("settlement cycle running for %s", running.Round(time.Second))
+		}
+		return nil
+	}
+	if idle := now.Sub(time.Unix(0, lastDone)); idle > 3*sw.interval+5*time.Second {
+		return fmt.Errorf("no settlement cycle for %s", idle.Round(time.Second))
+	}
+	return nil
 }
 
 func NewSettlementWorker(
@@ -50,6 +81,7 @@ func NewSettlementWorker(
 }
 
 func (sw *SettlementWorker) Start(ctx context.Context) {
+	sw.lastCycleDoneNs.Store(time.Now().UnixNano())
 	sw.wg.Add(1)
 	go func() {
 		defer sw.wg.Done()
@@ -76,6 +108,11 @@ func (sw *SettlementWorker) Start(ctx context.Context) {
 
 func (sw *SettlementWorker) runCycle(ctx context.Context) {
 	start := time.Now()
+	sw.cycleStartedNs.Store(start.UnixNano())
+	defer func() {
+		sw.lastCycleDoneNs.Store(time.Now().UnixNano())
+		sw.cycleStartedNs.Store(0)
+	}()
 	settledCount, err := sw.settler.SettlePendingDeposits(ctx)
 	duration := time.Since(start)
 	if err != nil {

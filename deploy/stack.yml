@@ -302,6 +302,14 @@ services:
       SHUTDOWN_TIMEOUT: 15s
       METRICS_PORT: "9090"
       LOG_LEVEL: warn
+    healthcheck:
+      # Liveness of the settlement loop (see SettlementWorker.Liveness). Database or NATS outages
+      # do not fail it, so they never cause restart loops; a stuck process does.
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9090/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 3s
+      retries: 4
+      start_period: 60s
     deploy:
       replicas: 4
       resources:

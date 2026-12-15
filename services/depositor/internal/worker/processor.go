@@ -12,6 +12,7 @@ import (
 	"github.com/alihojaty/reliable-deposit-processor/services/depositor/internal/repository"
 	"github.com/nats-io/nats.go/jetstream"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 )
 
 type JetStreamMessage interface {
@@ -138,10 +139,11 @@ func (p *Processor) HandleMessage(workerID int, msg JetStreamMessage) {
 	rawPayload := msg.Data()
 	p.metrics.IncReceived()
 
-	p.logger.Info("Message received",
-		zap.Int("worker_id", workerID),
-		zap.Int("payload_bytes", len(rawPayload)),
-	)
+	// Per-message success logs are Debug: at load-test rates Info would emit tens of thousands of
+	// lines per second. Amounts and user IDs are never logged; event_id is enough for tracing.
+	if ce := p.logger.Check(zapcore.DebugLevel, "Message received"); ce != nil {
+		ce.Write(zap.Int("worker_id", workerID), zap.Int("payload_bytes", len(rawPayload)))
+	}
 
 	event, err := domain.ParseAndValidateDepositEvent(rawPayload)
 	if err != nil {
@@ -186,7 +188,6 @@ func (p *Processor) HandleMessage(workerID int, msg JetStreamMessage) {
 			p.logger.Warn("Duplicate message detected",
 				zap.Int("worker_id", workerID),
 				zap.String("event_id", event.EventID),
-				zap.Int("user_id", event.UserID),
 			)
 			if ackErr := msg.Ack(); ackErr != nil {
 				p.logger.Error("Failed to ACK duplicate message",
@@ -244,13 +245,9 @@ func (p *Processor) HandleMessage(workerID int, msg JetStreamMessage) {
 		return
 	}
 
-	p.logger.Info("Message processed",
-		zap.Int("worker_id", workerID),
-		zap.String("event_id", event.EventID),
-		zap.Int("user_id", event.UserID),
-		zap.String("currency", event.Currency),
-		zap.String("amount", event.Amount.String()),
-	)
+	if ce := p.logger.Check(zapcore.DebugLevel, "Message processed"); ce != nil {
+		ce.Write(zap.Int("worker_id", workerID), zap.String("event_id", event.EventID))
+	}
 }
 
 // maxRetryDelay caps the exponential redelivery backoff for temporary failures.

@@ -101,12 +101,36 @@ type Server struct {
 	logger  *zap.Logger
 }
 
+// ServerOption customizes the metrics server.
+type ServerOption func(*serverOptions)
+
+type serverOptions struct {
+	healthCheck func() error
+}
+
+// WithHealthCheck makes /healthz return 503 with the error text whenever check returns an error
+// (used as the container healthcheck). Without it /healthz always answers 200.
+func WithHealthCheck(check func() error) ServerOption {
+	return func(o *serverOptions) { o.healthCheck = check }
+}
+
 // StartServer starts a dedicated HTTP server for /metrics on the given port.
 // This server is meant to be shut down as the very last step during process termination.
-func StartServer(port int, reg *prometheus.Registry, logger *zap.Logger) *Server {
+func StartServer(port int, reg *prometheus.Registry, logger *zap.Logger, opts ...ServerOption) *Server {
+	var o serverOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", Handler(reg))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		if o.healthCheck != nil {
+			if err := o.healthCheck(); err != nil {
+				http.Error(w, err.Error(), http.StatusServiceUnavailable)
+				return
+			}
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})

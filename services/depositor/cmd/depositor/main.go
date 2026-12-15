@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/signal"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -64,7 +65,15 @@ func main() {
 	promReg := metricsx.NewRegistry("depositor", repo.DB(), cfg.DBName)
 	metricsCollector := metrics.NewCollector(promReg)
 	repo.SetBatchObserver(metricsCollector)
-	metricsSrv := metricsx.StartServer(cfg.MetricsPort, promReg, log)
+	// /healthz (container healthcheck) reports a stuck settlement loop; it is set once the worker
+	// exists, so startup while waiting for NATS counts as healthy.
+	var liveSettlement atomic.Pointer[worker.SettlementWorker]
+	metricsSrv := metricsx.StartServer(cfg.MetricsPort, promReg, log, metricsx.WithHealthCheck(func() error {
+		if sw := liveSettlement.Load(); sw != nil {
+			return sw.Liveness(time.Now())
+		}
+		return nil
+	}))
 
 	natsAuth := broker.AuthOptions(cfg.NatsUser, cfg.NatsPassword)
 	if len(natsAuth) == 0 {
@@ -128,6 +137,7 @@ func main() {
 
 	settlementWorker := worker.NewSettlementWorker(repo, cfg.SettlementInterval, log, metricsCollector)
 	settlementWorker.Start(workCtx)
+	liveSettlement.Store(settlementWorker)
 
 	// Independent check of balances against settled deposits (results in ledger_reconciliation_runs).
 	reconciliationWorker := worker.NewReconciliationWorker(repo, cfg.ReconciliationInterval, log, metricsCollector)

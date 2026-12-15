@@ -344,13 +344,11 @@ func (s *Server) PublishDeposit(ctx context.Context, req *depositv1.PublishDepos
 		s.metrics.JetStreamPublishTotal.WithLabelValues(metrics.PublishResultOK).Inc()
 	}
 
-	if s.logger.Core().Enabled(zapcore.InfoLevel) {
-		s.logger.Info("Deposit event published via gRPC",
+	// Per-request success log at Debug, without amount or user (financial data stays out of logs).
+	if ce := s.logger.Check(zapcore.DebugLevel, "Deposit event published via gRPC"); ce != nil {
+		ce.Write(
 			zap.String("request_id", reqID),
 			zap.String("event_id", event.EventID),
-			zap.Int("user_id", event.UserID),
-			zap.String("currency", event.Currency),
-			zap.String("amount", normAmountStr),
 			zap.Uint64("stream_sequence", ack.Sequence),
 			zap.Bool("duplicate", ack.Duplicate),
 		)
@@ -390,14 +388,15 @@ func UnaryInterceptors(logger *zap.Logger, extra ...grpc.UnaryServerInterceptor)
 	chain = append(chain, extra...)
 	chain = append(chain,
 		func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-			if !logger.Core().Enabled(zapcore.InfoLevel) {
+			// Per-call access log at Debug (one line per deposit at Info is too much volume).
+			if !logger.Core().Enabled(zapcore.DebugLevel) {
 				return handler(ctx, req)
 			}
 			start := time.Now()
 			reqID := extractRequestID(ctx)
 			resp, err := handler(ctx, req)
 			st, _ := status.FromError(err)
-			logger.Info("gRPC call completed",
+			logger.Debug("gRPC call completed",
 				zap.String("method", info.FullMethod),
 				zap.String("request_id", reqID),
 				zap.String("grpc_code", st.Code().String()),

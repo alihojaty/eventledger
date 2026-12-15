@@ -468,3 +468,48 @@ func TestProcessor_PersistenceRejected_MovesToDLQThenAck(t *testing.T) {
 		t.Fatalf("expected DLQ publish then ACK without NAK, got %v naked=%v", order, msg.naked)
 	}
 }
+
+type blockingSettler struct{ release chan struct{} }
+
+func (b *blockingSettler) SettlePendingDeposits(ctx context.Context) (int64, error) {
+	select {
+	case <-b.release:
+	case <-ctx.Done():
+	}
+	return 0, nil
+}
+
+// Audit finding: the depositor had no healthcheck. Liveness tracks the settlement loop: healthy
+// before start and while cycles complete (even failing ones), unhealthy when it stops cycling.
+func TestSettlementWorker_Liveness(t *testing.T) {
+	settler := &blockingSettler{release: make(chan struct{})}
+	sw := NewSettlementWorker(settler, 20*time.Millisecond, zap.NewNop())
+	now := time.Now()
+
+	if err := sw.Liveness(now); err != nil {
+		t.Fatalf("not started yet must count as healthy: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sw.Start(ctx)
+	if err := sw.Liveness(time.Now()); err != nil {
+		t.Fatalf("freshly started worker must be healthy: %v", err)
+	}
+
+	time.Sleep(60 * time.Millisecond) // the first cycle is now blocked inside SettlePendingDeposits
+	if err := sw.Liveness(time.Now()); err != nil {
+		t.Fatalf("a cycle in progress within maxSettlementCycle is healthy: %v", err)
+	}
+	if err := sw.Liveness(time.Now().Add(maxSettlementCycle + time.Minute)); err == nil {
+		t.Fatal("a cycle running longer than maxSettlementCycle must be reported as stuck")
+	}
+
+	close(settler.release)
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	sw.wg.Wait()
+	if err := sw.Liveness(time.Now().Add(time.Minute)); err == nil {
+		t.Fatal("no cycle for three intervals must be reported as stuck")
+	}
+}
