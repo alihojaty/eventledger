@@ -10,7 +10,7 @@ SECRETS_DIR := .secrets
 # Each secret is generated locally with 256 bits of randomness by `make secrets` and becomes the Docker
 # secret deposit_<name>. No credential value is ever written into this repository.
 SECRET_NAMES := api_key postgres_password dashboard_admin_token nats_publisher_password nats_depositor_password nats_dashboard_password \
-	pg_app_password pg_dashboard_password pg_exporter_password pg_backup_password
+	pg_app_password pg_dashboard_password pg_exporter_password pg_backup_password grafana_admin_password
 # SHA-256 of credentials that were once hardcoded in this Makefile (they remain in git history and are
 # therefore public). `make secrets` refuses to continue while any secret file still holds one of them.
 LEAKED_SECRET_SHA256 := 9b9ee3eb3aae5fc04b9afdd7a52b63540a068f65012cbac419be13e795bd7a5c d5a65849873b0bae1d020603f699c09597c7a784a3ccf0f8c6f6a666b5843228
@@ -29,7 +29,7 @@ LDFLAGS := -s -w \
 	-X github.com/alihojaty/reliable-deposit-processor/pkg/metricsx.Revision=$(IMAGE_TAG) \
 	-X github.com/alihojaty/reliable-deposit-processor/pkg/metricsx.Version=$(SERVICE_VERSION)
 
-.PHONY: all build test lint tidy up down scale proto loadgen registry images deploy db-roles backup-now undeploy secrets certs rotate-secrets publisher-stats build-loadgen chaos-500k chaos-5m metrics-check
+.PHONY: all build test lint tidy up down scale proto loadgen registry images deploy db-roles backup-now undeploy secrets certs rotate-secrets publisher-stats build-loadgen chaos-500k chaos-5m metrics-check rules-check
 
 all: lint test build
 
@@ -265,7 +265,13 @@ metrics-check:
 	   docker exec "$$PROM_CID" /bin/sh -c "wget -qO- http://$$target/metrics | promtool check metrics" || exit 1; \
 	   echo "     OK: $$target passed promtool check metrics with 0 warnings!"; \
 	done
-	@echo "==> Verifying Prometheus recording rules syntax via promtool check rules..."
-	@docker run --rm -v "$(CURDIR)/deploy/prometheus/rules:/rules:ro" --entrypoint /bin/promtool prom/prometheus:v2.55.1 \
-	   check rules /rules/recording_rules.yml
+	@$(MAKE) --no-print-directory rules-check
 	@echo "==> ALL METRICS & RULES CHECKS PASSED!"
+
+# Validates recording/alerting rules and runs the alert unit tests (no running stack needed).
+rules-check:
+	@echo "==> Verifying Prometheus rules via promtool check rules / test rules..."
+	@docker run --rm -v "$(CURDIR)/deploy/prometheus/rules:/rules:ro" --entrypoint /bin/promtool prom/prometheus:v2.55.1 \
+	   check rules /rules/recording_rules.yml /rules/alert_rules.yml
+	@docker run --rm -v "$(CURDIR)/deploy/prometheus/rules:/rules:ro" --entrypoint /bin/promtool prom/prometheus:v2.55.1 \
+	   test rules /rules/tests/alert_rules_test.yml

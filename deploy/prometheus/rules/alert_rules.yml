@@ -1,0 +1,129 @@
+# Alerting rules for the deposit ledger (audit finding H5). Routed by Alertmanager
+# (deploy/alertmanager/alertmanager.yml). severity=critical means money may be wrong or stuck.
+groups:
+  - name: ledger_integrity
+    rules:
+      - alert: LedgerDiscrepancy
+        expr: max(pg_ledger_reconciliation_discrepancy_count) > 0 or max(pg_ledger_reconciliation_summary_drift_count) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Balances do not match settled deposits"
+          description: >-
+            The latest independent reconciliation found {{ $value }} wallet(s) whose balance or settlement
+            summary differs from SUM(settled deposits). Inspect ledger_reconciliation_runs.discrepancies.
+
+      - alert: LedgerReconciliationStale
+        expr: time() - max(pg_ledger_reconciliation_last_run_timestamp_seconds) > 600
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No ledger reconciliation in the last 10 minutes"
+          description: "Depositor reconciliation workers are not producing runs; balances are unverified."
+
+      - alert: LedgerReconciliationMissing
+        expr: absent(pg_ledger_reconciliation_last_run_timestamp_seconds)
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No ledger reconciliation result is available"
+          description: "postgres-exporter exports no reconciliation run (none exists or the query fails)."
+
+  - name: settlement
+    rules:
+      - alert: SettlementStalled
+        expr: max(pg_deposits_oldest_unsettled_age_seconds) > 120
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Deposits are not being settled into balances"
+          description: >-
+            The oldest unsettled deposit is {{ $value | humanizeDuration }} old (settlement runs every 5s).
+            Check depositor logs for settle_pending_deposits errors.
+
+      - alert: SettlementErrors
+        expr: sum(increase(depositor_settlement_runs_total{result="error"}[5m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "settle_pending_deposits() is failing"
+          description: "{{ $value }} settlement run(s) failed in the last 5 minutes."
+
+  - name: ingestion
+    rules:
+      - alert: IdempotencyConflicts
+        expr: >-
+          sum(increase(depositor_messages_total{result="idempotency_conflict"}[10m])) > 0
+          or sum(increase(publisher_idempotency_conflicts_total[10m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "An Idempotency-Key was reused with a different payload"
+          description: "Conflicting deposits were rejected (409) or quarantined in the DLQ as IDEMPOTENCY_CONFLICT."
+
+      - alert: DeadLetterQueueGrowing
+        expr: delta(jetstream_stream_total_messages{stream_name="DEPOSITS_DLQ"}[10m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Messages are being dead-lettered"
+          description: "{{ $value }} message(s) entered DEPOSITS_DLQ in the last 10 minutes; they are not credited until replayed."
+
+      - alert: DepositorPersistentRetries
+        expr: sum(rate(depositor_messages_total{result="retry"}[5m])) > 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Depositor keeps NAKing messages"
+          description: "Deposits are retried for 10 minutes (database or DLQ failures); messages are redelivered forever until fixed."
+
+      - alert: ConsumerLagHigh
+        expr: depositor:consumer_lag:messages > 100000
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Depositor is falling behind the DEPOSITS stream"
+          description: "{{ $value }} messages are pending or unacknowledged for the deposits_processor consumer."
+
+  - name: availability
+    rules:
+      - alert: GatewayHighErrorRate
+        expr: gateway:http_errors:ratio1m > 0.05
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "More than 5% of gateway requests fail with 5xx"
+          description: "Current 5xx ratio: {{ $value | humanizePercentage }}."
+
+      - alert: NoReadyPublisher
+        expr: sum(publisher_ready) == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No publisher replica is ready"
+          description: "Every deposit request fails with 503."
+
+      - alert: DepositorDisconnectedFromNATS
+        expr: min(depositor_nats_connected) == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "A depositor replica lost its NATS connection"
+          description: "Deposits are not consumed by at least one replica."
+
+      - alert: ScrapeTargetDown
+        expr: up == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.job }} target {{ $labels.instance }} is down"
+          description: "Prometheus cannot scrape this target; alerts that depend on it are blind."

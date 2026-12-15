@@ -176,7 +176,8 @@ services:
       - "--storage.tsdb.retention.time=7d"
       - "--enable-feature=exemplar-storage"
     ports:
-      - "9090:9090"
+      # Loopback only: Prometheus has no authentication.
+      - "127.0.0.1:9090:9090"
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./prometheus/rules:/etc/prometheus/rules:ro
@@ -186,13 +187,14 @@ services:
   grafana:
     image: grafana/grafana-oss:11.2.0
     ports:
-      - "3030:3000"
+      - "127.0.0.1:3030:3000"
     volumes:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
     environment:
       GF_AUTH_ANONYMOUS_ENABLED: "true"
-      GF_AUTH_ANONYMOUS_ORG_ROLE: "Admin"
+      # Dev only: read-only anonymous access (it used to be anonymous Admin).
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Viewer"
       GF_USERS_DEFAULT_THEME: "light"
       GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: "/var/lib/grafana/dashboards/deposit-overview.json"
     depends_on:

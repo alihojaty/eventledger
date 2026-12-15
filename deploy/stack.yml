@@ -17,6 +17,7 @@ volumes:
   prometheus_data:
   # Logical backups written by postgres-backup (copy them off-host; see docs/security-hardening.md).
   postgres_backups:
+  alertmanager_data:
 
 configs:
   # Config objects are immutable; the image tag in each name lets every deploy ship a new version.
@@ -35,6 +36,27 @@ configs:
   postgres_backup_script:
     name: deposit_postgres_backup_script_${IMAGE_TAG:?IMAGE_TAG is required}
     file: ./postgres/backup.sh
+  prometheus_conf:
+    name: deposit_prometheus_conf_${IMAGE_TAG:?IMAGE_TAG is required}
+    file: ./prometheus/prometheus.yml
+  prometheus_recording_rules:
+    name: deposit_prometheus_recording_rules_${IMAGE_TAG:?IMAGE_TAG is required}
+    file: ./prometheus/rules/recording_rules.yml
+  prometheus_alert_rules:
+    name: deposit_prometheus_alert_rules_${IMAGE_TAG:?IMAGE_TAG is required}
+    file: ./prometheus/rules/alert_rules.yml
+  alertmanager_conf:
+    name: deposit_alertmanager_conf_${IMAGE_TAG:?IMAGE_TAG is required}
+    file: ./alertmanager/alertmanager.yml
+  grafana_datasources:
+    name: deposit_grafana_datasources_${IMAGE_TAG:?IMAGE_TAG is required}
+    file: ./grafana/provisioning/datasources/datasource.yml
+  grafana_dashboard_provider:
+    name: deposit_grafana_dashboard_provider_${IMAGE_TAG:?IMAGE_TAG is required}
+    file: ./grafana/provisioning/dashboards/provider.yml
+  grafana_dashboard_overview:
+    name: deposit_grafana_dashboard_overview_${IMAGE_TAG:?IMAGE_TAG is required}
+    file: ./grafana/dashboards/deposit-overview.json
 
 # All secrets are generated with random values by `make secrets` (see Makefile).
 secrets:
@@ -77,6 +99,8 @@ secrets:
   deposit_pg_exporter_password:
     external: true
   deposit_pg_backup_password:
+    external: true
+  deposit_grafana_admin_password:
     external: true
 
 services:
@@ -660,17 +684,18 @@ services:
       - "--storage.tsdb.path=/prometheus"
       - "--storage.tsdb.retention.time=7d"
       - "--enable-feature=exemplar-storage"
-      - "--web.enable-lifecycle"
+      # No --web.enable-lifecycle (unauthenticated /-/quit and /-/reload) and no published port:
+      # Prometheus is reachable only inside the overlay; humans use Grafana (authenticated).
     networks:
       - deposit_overlay
-    ports:
-      - target: 9090
-        published: 9090
-        protocol: tcp
-        mode: ingress
+    configs:
+      - source: prometheus_conf
+        target: /etc/prometheus/prometheus.yml
+      - source: prometheus_recording_rules
+        target: /etc/prometheus/rules/recording_rules.yml
+      - source: prometheus_alert_rules
+        target: /etc/prometheus/rules/alert_rules.yml
     volumes:
-      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - ./prometheus/rules:/etc/prometheus/rules:ro
       - prometheus_data:/prometheus
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9090/-/healthy >/dev/null || exit 1"]
@@ -696,6 +721,41 @@ services:
         max_attempts: 0
         window: 60s
 
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    command:
+      - "--config.file=/etc/alertmanager/alertmanager.yml"
+      - "--storage.path=/alertmanager"
+    networks:
+      - deposit_overlay
+    configs:
+      - source: alertmanager_conf
+        target: /etc/alertmanager/alertmanager.yml
+    volumes:
+      - alertmanager_data:/alertmanager
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9093/-/healthy >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    deploy:
+      replicas: 1
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 128M
+        reservations:
+          memory: 32M
+      placement:
+        constraints:
+          - node.labels.stateful == true
+      restart_policy:
+        condition: any
+        delay: 3s
+        max_attempts: 0
+        window: 60s
+
   grafana:
     image: grafana/grafana-oss:11.2.0
     networks:
@@ -705,12 +765,27 @@ services:
         published: 3030
         protocol: tcp
         mode: ingress
-    volumes:
-      - ./grafana/provisioning:/etc/grafana/provisioning:ro
-      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    configs:
+      - source: grafana_datasources
+        target: /etc/grafana/provisioning/datasources/datasource.yml
+      - source: grafana_dashboard_provider
+        target: /etc/grafana/provisioning/dashboards/provider.yml
+      - source: grafana_dashboard_overview
+        target: /var/lib/grafana/dashboards/deposit-overview.json
+    secrets:
+      - source: deposit_grafana_admin_password
+        target: grafana_admin_password
     environment:
-      GF_AUTH_ANONYMOUS_ENABLED: "true"
-      GF_AUTH_ANONYMOUS_ORG_ROLE: "Admin"
+      # No anonymous access (it used to be anonymous Admin on a published port).
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_USERS_ALLOW_ORG_CREATE: "false"
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_admin_password
+      GF_SECURITY_DISABLE_GRAVATAR: "true"
+      GF_SECURITY_COOKIE_SAMESITE: strict
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
       GF_USERS_DEFAULT_THEME: "light"
       GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: "/var/lib/grafana/dashboards/deposit-overview.json"
     deploy:

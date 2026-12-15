@@ -18,7 +18,7 @@ groups:
 
       # Publisher golden signals & per-instance rate
       - record: publisher:grpc_requests_by_instance:rate1m
-        expr: sum by (instance) (rate(grpc_server_handled_total{service="publisher",grpc_Method="PublishDeposit"}[1m]))
+        expr: sum by (instance) (rate(grpc_server_handled_total{service="publisher",grpc_method="PublishDeposit"}[1m]))
 
       - record: publisher:jetstream_publish_errors:ratio1m
         expr: |

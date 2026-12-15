@@ -11,3 +11,14 @@ datasources:
     jsonData:
       timeInterval: "5s"
       httpMethod: POST
+
+  # Alert state from Alertmanager (audit finding H5), visible under Alerting in Grafana.
+  - name: Alertmanager
+    uid: alertmanager_ds
+    type: alertmanager
+    access: proxy
+    url: http://alertmanager:9093
+    editable: false
+    jsonData:
+      implementation: prometheus
+      handleGrafanaManagedAlerts: false

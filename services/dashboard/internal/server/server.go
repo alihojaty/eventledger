@@ -2007,9 +2007,9 @@ const dashboardHTML = `<!DOCTYPE html>
           <i data-lucide="bar-chart-3" class="w-3.5 h-3.5"></i>
           <span>باز کردن داشبورد Grafana (:3030)</span>
         </a>
-        <a href="http://localhost:9090/targets" target="_blank" rel="noopener" class="px-3.5 py-2 rounded-xl text-xs font-bold bg-slate-800 text-white hover:bg-slate-900 transition shadow-sm flex items-center gap-1.5">
-          <i data-lucide="target" class="w-3.5 h-3.5"></i>
-          <span>صفحه Targets پرومتئوس (:9090)</span>
+        <a href="http://localhost:3030/alerting/list" target="_blank" rel="noopener" class="px-3.5 py-2 rounded-xl text-xs font-bold bg-slate-800 text-white hover:bg-slate-900 transition shadow-sm flex items-center gap-1.5">
+          <i data-lucide="bell" class="w-3.5 h-3.5"></i>
+          <span>هشدارها در Grafana (:3030)</span>
         </a>
       </div>
     </div>

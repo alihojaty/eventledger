@@ -1,0 +1,83 @@
+# promtool unit tests for alert_rules.yml:
+#   docker run --rm -v "$PWD/deploy/prometheus/rules:/rules:ro" --entrypoint /bin/promtool \
+#     prom/prometheus:v2.55.1 test rules /rules/tests/alert_rules_test.yml
+rule_files:
+  - ../alert_rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'pg_ledger_reconciliation_discrepancy_count{instance="pgx"}'
+        values: "0 0 2"
+      - series: 'pg_ledger_reconciliation_summary_drift_count{instance="pgx"}'
+        values: "0 0 0"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: LedgerDiscrepancy
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: LedgerDiscrepancy
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: "Balances do not match settled deposits"
+              description: >-
+                The latest independent reconciliation found 2 wallet(s) whose balance or settlement
+                summary differs from SUM(settled deposits). Inspect ledger_reconciliation_runs.discrepancies.
+
+  - interval: 1m
+    input_series:
+      # The oldest unsettled deposit keeps aging: settlement is stuck.
+      - series: 'pg_deposits_oldest_unsettled_age_seconds{instance="pgx"}'
+        values: "5 65 125 185 245 305"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: SettlementStalled
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: SettlementStalled
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: "Deposits are not being settled into balances"
+              description: >-
+                The oldest unsettled deposit is 5m 5s old (settlement runs every 5s).
+                Check depositor logs for settle_pending_deposits errors.
+
+  - interval: 1m
+    input_series:
+      - series: 'pg_ledger_reconciliation_last_run_timestamp_seconds{instance="pgx"}'
+        values: "0x20"
+    alert_rule_test:
+      # time() - 0 > 600 from minute 11 on, and the rule needs 5 more minutes.
+      - eval_time: 14m
+        alertname: LedgerReconciliationStale
+        exp_alerts: []
+      - eval_time: 17m
+        alertname: LedgerReconciliationStale
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: "No ledger reconciliation in the last 10 minutes"
+              description: "Depositor reconciliation workers are not producing runs; balances are unverified."
+
+  - interval: 1m
+    input_series:
+      - series: 'publisher_ready{instance="p1"}'
+        values: "1 0 0 0"
+      - series: 'publisher_ready{instance="p2"}'
+        values: "0 0 0 0"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: NoReadyPublisher
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: "No publisher replica is ready"
+              description: "Every deposit request fails with 503."
