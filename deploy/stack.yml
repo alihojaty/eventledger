@@ -4,17 +4,37 @@ networks:
   deposit_overlay:
     name: deposit_overlay
     driver: overlay
-    attachable: true
+    # Not attachable: ad-hoc containers (`docker run --network ...`) must not be able to join the
+    # network that carries NATS, Postgres and the publisher gRPC port.
+    attachable: false
+    driver_opts:
+      # IPsec-encrypt VXLAN traffic between Swarm nodes (NATS, Postgres and gRPC have no TLS).
+      encrypted: "true"
 
 volumes:
   postgres_data:
   nats_data:
   prometheus_data:
 
+configs:
+  nats_conf:
+    # Config objects are immutable; the image tag in the name lets each deploy ship a new version.
+    name: deposit_nats_conf_${IMAGE_TAG:?IMAGE_TAG is required}
+    file: ./nats/nats-server.conf
+
+# All secrets are generated with random values by `make secrets` (see Makefile).
 secrets:
   deposit_api_key:
     external: true
   deposit_postgres_password:
+    external: true
+  deposit_dashboard_admin_token:
+    external: true
+  deposit_nats_publisher_password:
+    external: true
+  deposit_nats_depositor_password:
+    external: true
+  deposit_nats_dashboard_password:
     external: true
 
 services:
@@ -81,7 +101,26 @@ services:
 
   nats:
     image: nats:2.10-alpine
-    command: ["-js", "-sd", "/data", "-m", "8222"]
+    # Every client must authenticate (see deploy/nats/nats-server.conf). The passwords are read
+    # from Docker secrets and exported for the config's $NATS_*_PASSWORD references.
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        export
+        NATS_PUBLISHER_PASSWORD="$$(cat /run/secrets/nats_publisher_password)"
+        NATS_DEPOSITOR_PASSWORD="$$(cat /run/secrets/nats_depositor_password)"
+        NATS_DASHBOARD_PASSWORD="$$(cat /run/secrets/nats_dashboard_password)"
+        && exec nats-server -c /etc/nats/nats-server.conf
+    configs:
+      - source: nats_conf
+        target: /etc/nats/nats-server.conf
+    secrets:
+      - source: deposit_nats_publisher_password
+        target: nats_publisher_password
+      - source: deposit_nats_depositor_password
+        target: nats_depositor_password
+      - source: deposit_nats_dashboard_password
+        target: nats_dashboard_password
     networks:
       - deposit_overlay
     volumes:
@@ -123,6 +162,8 @@ services:
     secrets:
       - source: deposit_postgres_password
         target: postgres_password
+      - source: deposit_nats_depositor_password
+        target: nats_password
     stop_grace_period: 25s
     environment:
       IMAGE_TAG: ${IMAGE_TAG}
@@ -134,6 +175,8 @@ services:
       POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
       MIGRATIONS_PATH: file:///app/migrations
       NATS_URL: nats://nats:4222
+      NATS_USER: depositor
+      NATS_PASSWORD_FILE: /run/secrets/nats_password
       WORKER_COUNT: "32"
       RETRY_INTERVAL: 5s
       SETTLEMENT_INTERVAL: 5s
@@ -166,10 +209,17 @@ services:
     image: ${REGISTRY:-127.0.0.1:5000}/reliable-deposit-publisher:${IMAGE_TAG:?IMAGE_TAG is required}
     networks:
       - deposit_overlay
+    secrets:
+      - source: deposit_nats_publisher_password
+        target: nats_password
     stop_grace_period: 25s
     environment:
       IMAGE_TAG: ${IMAGE_TAG}
       NATS_URL: nats://nats:4222
+      NATS_USER: publisher
+      NATS_PASSWORD_FILE: /run/secrets/nats_password
+      # The random deposit generator credits real balances; it is never available in this stack.
+      ALLOW_SIMULATED_DEPOSITS: "false"
       PUBLISH_ENABLED: "false"
       PUBLISH_INTERVAL: 1s
       PUBLISHER_GRPC_PORT: "50051"
@@ -276,6 +326,10 @@ services:
         target: api_key
       - source: deposit_postgres_password
         target: postgres_password
+      - source: deposit_dashboard_admin_token
+        target: dashboard_admin_token
+      - source: deposit_nats_dashboard_password
+        target: nats_password
     stop_grace_period: 10s
     environment:
       IMAGE_TAG: ${IMAGE_TAG}
@@ -286,8 +340,13 @@ services:
       DB_SSLMODE: disable
       POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
       NATS_URL: nats://nats:4222
+      NATS_USER: dashboard
+      NATS_PASSWORD_FILE: /run/secrets/nats_password
       GATEWAY_URL: http://gateway:8081
       API_KEY_FILE: /run/secrets/api_key
+      # Mutating actions require POST /api/login with this token (stored in .secrets/).
+      DASHBOARD_ADMIN_TOKEN_FILE: /run/secrets/dashboard_admin_token
+      ALLOW_SIMULATED_DEPOSITS: "false"
       PORT: "8080"
       METRICS_PORT: "9090"
     healthcheck:

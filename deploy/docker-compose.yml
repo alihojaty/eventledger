@@ -22,7 +22,8 @@ services:
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: deposits_db
     ports:
-      - "5432:5432"
+      # Loopback only: this dev database uses a well-known password.
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql
     healthcheck:
@@ -36,8 +37,9 @@ services:
     image: nats:2.10-alpine
     command: ["-js", "-sd", "/data", "-m", "8222"]
     ports:
-      - "4222:4222"
-      - "8222:8222"
+      # Loopback only: dev NATS has no authentication (the Swarm stack does).
+      - "127.0.0.1:4222:4222"
+      - "127.0.0.1:8222:8222"
     volumes:
       - nats_data:/data
     healthcheck:
@@ -81,6 +83,8 @@ services:
     stop_grace_period: 25s
     environment:
       NATS_URL: ${NATS_URL_DOCKER:-nats://nats:4222}
+      # Dev only: the random deposit generator credits real balances; never enable it on a real ledger.
+      ALLOW_SIMULATED_DEPOSITS: "true"
       PUBLISH_ENABLED: ${PUBLISH_ENABLED:-false}
       PUBLISH_INTERVAL: ${PUBLISH_INTERVAL:-1s}
       PUBLISHER_GRPC_PORT: 50051
@@ -135,10 +139,13 @@ services:
       NATS_URL: ${NATS_URL_DOCKER:-nats://nats:4222}
       GATEWAY_URL: http://gateway:8081
       API_KEY: ${API_KEY:-dev-secret-api-key}
+      # Required for mutating dashboard actions (POST /api/login). Override it outside local dev.
+      DASHBOARD_ADMIN_TOKEN: ${DASHBOARD_ADMIN_TOKEN:-dev-dashboard-admin-token}
+      ALLOW_SIMULATED_DEPOSITS: "true"
       PORT: 8080
       METRICS_PORT: 9090
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     restart: unless-stopped
 
   nats-exporter:

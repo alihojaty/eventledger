@@ -100,3 +100,38 @@ func TestLoad_SecretFiles(t *testing.T) {
 		t.Errorf("expected DatabaseURL %q, got %q", expectedDSN, cfg.DatabaseURL)
 	}
 }
+
+func TestLoad_NATSCredentialsFromSecretFile(t *testing.T) {
+	os.Clearenv()
+	passFile := filepath.Join(t.TempDir(), "nats_password")
+	if err := os.WriteFile(passFile, []byte("nats-secret-pass\n"), 0600); err != nil {
+		t.Fatalf("failed to write nats_password secret file: %v", err)
+	}
+	t.Setenv("NATS_USER", "depositor")
+	t.Setenv("NATS_PASSWORD_FILE", passFile)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("failed to load config with NATS secret file: %v", err)
+	}
+	if cfg.NatsUser != "depositor" || cfg.NatsPassword != "nats-secret-pass" {
+		t.Errorf("expected NATS credentials depositor/nats-secret-pass, got %q/%q", cfg.NatsUser, cfg.NatsPassword)
+	}
+	if cfg.AllowSimulatedDeposits {
+		t.Errorf("ALLOW_SIMULATED_DEPOSITS must default to false")
+	}
+}
+
+func TestLoad_NATSCredentialsMustBePaired(t *testing.T) {
+	os.Clearenv()
+	t.Setenv("NATS_USER", "publisher")
+	if _, err := Load(); err == nil {
+		t.Fatalf("expected an error when NATS_USER is set without a password")
+	}
+
+	os.Clearenv()
+	t.Setenv("NATS_PASSWORD", "orphan-password")
+	if _, err := Load(); err == nil {
+		t.Fatalf("expected an error when NATS_PASSWORD is set without a user")
+	}
+}

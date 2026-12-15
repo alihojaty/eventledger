@@ -51,17 +51,20 @@ func (p *Publisher) SetEnabled(enable bool) {
 	}
 }
 
-func (p *Publisher) StartControlListener(ctx context.Context, natsURL string) {
+// StartControlListener subscribes to the "control.publisher" subject so the dashboard can toggle
+// the generator. Callers must only start it when simulated deposits are explicitly allowed.
+func (p *Publisher) StartControlListener(ctx context.Context, natsURL string, extraOpts ...nats.Option) {
+	connectOpts := append([]nats.Option{
+		nats.Name("reliable-deposit-publisher-control"),
+		nats.RetryOnFailedConnect(true),
+		nats.MaxReconnects(-1),
+		nats.ReconnectWait(2 * time.Second),
+	}, extraOpts...)
+
 	go func() {
 		backoff := 500 * time.Millisecond
 		for {
-			ctrlConn, err := nats.Connect(
-				natsURL,
-				nats.Name("reliable-deposit-publisher-control"),
-				nats.RetryOnFailedConnect(true),
-				nats.MaxReconnects(-1),
-				nats.ReconnectWait(2*time.Second),
-			)
+			ctrlConn, err := nats.Connect(natsURL, connectOpts...)
 			if err == nil {
 				sub, subErr := ctrlConn.Subscribe("control.publisher", func(msg *nats.Msg) {
 					var cmd struct {

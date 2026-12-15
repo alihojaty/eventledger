@@ -66,7 +66,11 @@ func main() {
 	repo.SetBatchObserver(metricsCollector)
 	metricsSrv := metricsx.StartServer(cfg.MetricsPort, promReg, log)
 
-	natsBroker, err := broker.NewNATSBroker(sigCtx, cfg.NatsURL, log)
+	natsAuth := broker.AuthOptions(cfg.NatsUser, cfg.NatsPassword)
+	if len(natsAuth) == 0 {
+		log.Warn("NATS_USER is not configured; connecting to NATS anonymously (local development only)")
+	}
+	natsBroker, err := broker.NewNATSBroker(sigCtx, cfg.NatsURL, log, natsAuth...)
 	if err != nil {
 		_ = repo.Close()
 		log.Fatal("Failed to initialize NATS JetStream broker", zap.Error(err))
@@ -137,6 +141,7 @@ func main() {
 	metrics.StartTelemetryReporter(
 		sigCtx,
 		cfg.NatsURL,
+		natsAuth,
 		cfg.WorkerCount,
 		metricsCollector.GetSnapshot,
 		consumerGroup.ActiveWorkerCount,

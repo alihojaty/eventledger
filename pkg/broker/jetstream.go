@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -51,7 +52,26 @@ type NATSBroker struct {
 	savedAckWait       time.Duration
 }
 
-func NewNATSBroker(ctx context.Context, natsURL string, logger *zap.Logger) (*NATSBroker, error) {
+// AuthOptions returns the NATS connect options for username/password authentication, or no
+// options when user is empty (anonymous connection, local development only).
+func AuthOptions(user, password string) []nats.Option {
+	if user == "" {
+		return nil
+	}
+	return []nats.Option{nats.UserInfo(user, password)}
+}
+
+// RedactURL hides any password embedded in a connection URL before it is logged.
+func RedactURL(raw string) string {
+	if u, err := url.Parse(raw); err == nil {
+		return u.Redacted()
+	}
+	return "<unparseable url>"
+}
+
+// NewNATSBroker connects to NATS (retrying until ctx is done) and provisions the streams.
+// extraOpts are appended to the default connect options, e.g. AuthOptions(user, password).
+func NewNATSBroker(ctx context.Context, natsURL string, logger *zap.Logger, extraOpts ...nats.Option) (*NATSBroker, error) {
 	b := &NATSBroker{
 		logger: logger,
 	}
@@ -59,25 +79,26 @@ func NewNATSBroker(ctx context.Context, natsURL string, logger *zap.Logger) (*NA
 	backoff := 500 * time.Millisecond
 	const maxBackoff = 5 * time.Second
 
+	connectOpts := append([]nats.Option{
+		nats.Name("reliable-deposit-processor"),
+		nats.Timeout(5 * time.Second),
+		nats.MaxReconnects(-1),
+		nats.ReconnectWait(1 * time.Second),
+		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
+			logger.Warn("Temporary failure",
+				zap.String("component", "nats_broker"),
+				zap.String("event", "disconnected from NATS"),
+				zap.Error(err),
+			)
+		}),
+		nats.ReconnectHandler(func(nc *nats.Conn) {
+			logger.Info("Reconnected to Message Broker", zap.String("url", nc.ConnectedUrlRedacted()))
+			go b.handleReconnected()
+		}),
+	}, extraOpts...)
+
 	for attempt := 1; ; attempt++ {
-		nc, err := nats.Connect(
-			natsURL,
-			nats.Name("reliable-deposit-processor"),
-			nats.Timeout(5*time.Second),
-			nats.MaxReconnects(-1),
-			nats.ReconnectWait(1*time.Second),
-			nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
-				logger.Warn("Temporary failure",
-					zap.String("component", "nats_broker"),
-					zap.String("event", "disconnected from NATS"),
-					zap.Error(err),
-				)
-			}),
-			nats.ReconnectHandler(func(nc *nats.Conn) {
-				logger.Info("Reconnected to Message Broker", zap.String("url", nc.ConnectedUrl()))
-				go b.handleReconnected()
-			}),
-		)
+		nc, err := nats.Connect(natsURL, connectOpts...)
 		if err == nil {
 			js, jsErr := jetstream.New(nc, jetstream.WithPublishAsyncMaxPending(65536))
 			if jsErr == nil {
@@ -98,7 +119,7 @@ func NewNATSBroker(ctx context.Context, natsURL string, logger *zap.Logger) (*NA
 		}
 
 		logger.Warn("Waiting for NATS JetStream broker to become ready",
-			zap.String("nats_url", natsURL),
+			zap.String("nats_url", RedactURL(natsURL)),
 			zap.Int("attempt", attempt),
 			zap.Duration("retry_in", backoff),
 			zap.Error(err),

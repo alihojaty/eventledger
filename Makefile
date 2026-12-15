@@ -2,7 +2,6 @@ MODULES := ./pkg ./services/depositor ./services/publisher ./services/dashboard 
 COMPOSE_FILE := deploy/docker-compose.yml
 STACK_FILE := deploy/stack.yml
 STACK_NAME ?= deposit
-OVERLAY_NET ?= deposit_overlay
 REGISTRY ?= 127.0.0.1:5000
 GIT_SHA := $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo "devbuild")
 IMAGE_TAG ?= $(GIT_SHA)
@@ -166,11 +165,16 @@ chaos-5m: build-loadgen
 	./scripts/verify_phase3.sh "$$RUN_ID" 5000000
 
 metrics-check:
-	@echo "==> Validating /metrics endpoints from inside network $(OVERLAY_NET) via promtool check metrics..."
-	@for target in "gateway:9090" "publisher:9090" "depositor:9090" "dashboard:9090"; do \
+	@echo "==> Validating /metrics endpoints from inside the stack's Prometheus task via promtool check metrics..."
+	@# The overlay network is intentionally not attachable, so the check runs inside the Prometheus task.
+	@PROM_CID="$$(docker ps -qf "name=$(STACK_NAME)_prometheus" | head -n 1)"; \
+	if [ -z "$$PROM_CID" ]; then \
+	   echo "ERROR: no running Prometheus task found for stack '$(STACK_NAME)'"; \
+	   exit 1; \
+	fi; \
+	for target in "gateway:9090" "publisher:9090" "depositor:9090" "dashboard:9090"; do \
 	   echo "  -> Checking http://$$target/metrics ..."; \
-	   docker run --rm --network $(OVERLAY_NET) --entrypoint /bin/sh prom/prometheus:v2.55.1 -c \
-	      "wget -qO- http://$$target/metrics | promtool check metrics" || exit 1; \
+	   docker exec "$$PROM_CID" /bin/sh -c "wget -qO- http://$$target/metrics | promtool check metrics" || exit 1; \
 	   echo "     OK: $$target passed promtool check metrics with 0 warnings!"; \
 	done
 	@echo "==> Verifying Prometheus recording rules syntax via promtool check rules..."

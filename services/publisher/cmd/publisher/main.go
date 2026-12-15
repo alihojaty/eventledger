@@ -76,7 +76,11 @@ func main() {
 		}
 	}()
 
-	natsBroker, err := broker.NewNATSBroker(sigCtx, cfg.NatsURL, log)
+	natsAuth := broker.AuthOptions(cfg.NatsUser, cfg.NatsPassword)
+	if len(natsAuth) == 0 {
+		log.Warn("NATS_USER is not configured; connecting to NATS anonymously (local development only)")
+	}
+	natsBroker, err := broker.NewNATSBroker(sigCtx, cfg.NatsURL, log, natsAuth...)
 	if err != nil {
 		log.Fatal("Failed to initialize NATS JetStream broker", zap.Error(err))
 	}
@@ -168,9 +172,19 @@ func main() {
 		}
 	}()
 
-	pub := generator.NewPublisher(natsBroker, cfg.PublishInterval, cfg.PublishEnabled, log)
-	pub.StartControlListener(sigCtx, cfg.NatsURL)
-	go pub.Start(sigCtx)
+	// The simulated generator publishes random deposits that are credited to real balances, and
+	// its control subject can switch it on remotely. It only exists when explicitly allowed.
+	switch {
+	case cfg.AllowSimulatedDeposits:
+		log.Warn("Simulated deposit generator is ALLOWED (ALLOW_SIMULATED_DEPOSITS=true); never enable this against a real ledger")
+		pub := generator.NewPublisher(natsBroker, cfg.PublishInterval, cfg.PublishEnabled, log)
+		pub.StartControlListener(sigCtx, cfg.NatsURL, natsAuth...)
+		go pub.Start(sigCtx)
+	case cfg.PublishEnabled:
+		log.Warn("PUBLISH_ENABLED=true ignored: the simulated deposit generator requires ALLOW_SIMULATED_DEPOSITS=true")
+	default:
+		log.Info("Simulated deposit generator is disabled")
+	}
 
 	// =========================================================================
 	// EXACT 6-STEP ORDERED GRACEFUL SHUTDOWN (+ METRICS SERVER LAST)

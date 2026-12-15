@@ -23,7 +23,14 @@ type Config struct {
 	PostgresPassFile string `env:"POSTGRES_PASSWORD_FILE"`
 	MigrationsPath   string `env:"MIGRATIONS_PATH" envDefault:"file://migrations"`
 
-	NatsURL string `env:"NATS_URL" envDefault:"nats://localhost:4222"`
+	NatsURL          string `env:"NATS_URL" envDefault:"nats://localhost:4222"`
+	NatsUser         string `env:"NATS_USER"`
+	NatsPassword     string `env:"NATS_PASSWORD"`
+	NatsPasswordFile string `env:"NATS_PASSWORD_FILE"`
+
+	// AllowSimulatedDeposits enables the built-in random deposit generator and its NATS control
+	// subject. It credits real balances, so it must never be enabled against a real ledger.
+	AllowSimulatedDeposits bool `env:"ALLOW_SIMULATED_DEPOSITS" envDefault:"false"`
 
 	WorkerCount        int           `env:"WORKER_COUNT" envDefault:"3"`
 	RetryInterval      time.Duration `env:"RETRY_INTERVAL" envDefault:"5s"`
@@ -101,6 +108,16 @@ func (c *Config) resolveSecrets() error {
 		c.PostgresPassword = val
 	}
 
+	if c.NatsPasswordFile != "" {
+		val, err := ReadSecretFile(c.NatsPasswordFile)
+		if err != nil {
+			return fmt.Errorf("reading NATS_PASSWORD_FILE: %w", err)
+		}
+		c.NatsPassword = val
+	}
+	c.NatsUser = strings.TrimSpace(c.NatsUser)
+	c.NatsPassword = strings.TrimSpace(c.NatsPassword)
+
 	if c.DatabaseURL == "" && c.PostgresPassword != "" {
 		u := &url.URL{
 			Scheme:   "postgres",
@@ -154,6 +171,9 @@ func (c *Config) validate() error {
 	}
 	if c.DrainDelay < 0 {
 		return fmt.Errorf("DRAIN_DELAY cannot be negative, got %v", c.DrainDelay)
+	}
+	if (c.NatsUser == "") != (c.NatsPassword == "") {
+		return fmt.Errorf("NATS_USER and NATS_PASSWORD(_FILE) must be configured together")
 	}
 	return nil
 }

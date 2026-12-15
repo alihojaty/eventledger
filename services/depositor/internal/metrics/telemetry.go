@@ -22,6 +22,7 @@ type DepositorTelemetry struct {
 func StartTelemetryReporter(
 	ctx context.Context,
 	natsURL string,
+	natsOpts []nats.Option,
 	workerCount int,
 	getSnapshot func() Snapshot,
 	activeWorkersFn ...func() int,
@@ -37,13 +38,13 @@ func StartTelemetryReporter(
 	}
 
 	go func() {
-		nc, err := nats.Connect(
-			natsURL,
-			nats.Name("reliable-deposit-telemetry-"+instanceID),
+		connectOpts := append([]nats.Option{
+			nats.Name("reliable-deposit-telemetry-" + instanceID),
 			nats.RetryOnFailedConnect(true),
 			nats.MaxReconnects(-1),
-			nats.ReconnectWait(2*time.Second),
-		)
+			nats.ReconnectWait(2 * time.Second),
+		}, natsOpts...)
+		nc, err := nats.Connect(natsURL, connectOpts...)
 		if err != nil {
 			return
 		}
