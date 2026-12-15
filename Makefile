@@ -110,22 +110,32 @@ deploy: registry secrets
 undeploy:
 	docker stack rm $(STACK_NAME)
 
+# Integration tests TRUNCATE tables and delete JetStream streams, so they only run against the
+# dedicated, disposable `deposits_test` database of the compose stack (see pkg/testenv).
+TEST_DATABASE_URL ?= postgres://postgres:postgres@127.0.0.1:5432/deposits_test?sslmode=disable
+TEST_NATS_URL ?= nats://127.0.0.1:4222
+
 test:
 	@echo "==> Starting infrastructure services for testing..."
 	docker compose -f $(COMPOSE_FILE) up -d postgres nats
 	@echo "==> Waiting for PostgreSQL to be ready..."
-	@for i in {1..30}; do \
+	@ready=0; \
+	for i in $$(seq 1 60); do \
 	   if docker compose -f $(COMPOSE_FILE) exec -T postgres pg_isready -U postgres -d deposits_db >/dev/null 2>&1; then \
-	      echo "PostgreSQL is ready!"; \
-	      break; \
+	      ready=1; echo "PostgreSQL is ready!"; break; \
 	   fi; \
 	   sleep 1; \
-	done
-	@echo "==> Running tests across all modules..."
+	done; \
+	if [ "$$ready" != 1 ]; then echo "ERROR: PostgreSQL did not become ready"; exit 1; fi
+	@docker compose -f $(COMPOSE_FILE) exec -T postgres psql -U postgres -tAc \
+	   "SELECT 1 FROM pg_database WHERE datname = 'deposits_test'" | grep -q 1 || \
+	   docker compose -f $(COMPOSE_FILE) exec -T postgres createdb -U postgres deposits_test
+	@echo "==> Running tests across all modules (integration tests enabled against deposits_test)..."
 	@set -e; \
 	for mod in $(MODULES); do \
 	   echo "--- Testing $$mod ---"; \
-	   (cd $$mod && go test -v -race -count=1 ./...) || { docker compose -f $(COMPOSE_FILE) down; exit 1; }; \
+	   (cd $$mod && EVENTLEDGER_INTEGRATION=1 EVENTLEDGER_TEST_DATABASE_URL='$(TEST_DATABASE_URL)' \
+	      EVENTLEDGER_TEST_NATS_URL='$(TEST_NATS_URL)' go test -v -race -count=1 ./...) || { docker compose -f $(COMPOSE_FILE) down; exit 1; }; \
 	done
 	@echo "==> Stopping infrastructure services..."
 	docker compose -f $(COMPOSE_FILE) down

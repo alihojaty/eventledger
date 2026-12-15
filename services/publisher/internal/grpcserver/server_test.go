@@ -2,12 +2,12 @@ package grpcserver
 
 import (
 	"context"
-	"os"
 	"testing"
 	"time"
 
 	"github.com/alihojaty/reliable-deposit-processor/pkg/broker"
 	depositv1 "github.com/alihojaty/reliable-deposit-processor/pkg/pb/deposit/v1"
+	"github.com/alihojaty/reliable-deposit-processor/pkg/testenv"
 	"github.com/alihojaty/reliable-deposit-processor/services/publisher/internal/healthmgr"
 	"github.com/alihojaty/reliable-deposit-processor/services/publisher/internal/metrics"
 	"github.com/google/uuid"
@@ -20,10 +20,7 @@ import (
 )
 
 func TestPublishDeposit_IntegrationWithNATS(t *testing.T) {
-	natsURL := os.Getenv("NATS_URL")
-	if natsURL == "" {
-		natsURL = "nats://localhost:4222"
-	}
+	natsURL := testenv.NATSURL(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

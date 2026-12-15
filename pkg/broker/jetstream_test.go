@@ -4,11 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"os"
 	"testing"
 	"time"
 
 	"github.com/alihojaty/reliable-deposit-processor/pkg/domain"
+	"github.com/alihojaty/reliable-deposit-processor/pkg/testenv"
 	"github.com/google/uuid"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/nats-io/nats.go/jetstream"
@@ -18,14 +18,8 @@ import (
 func setupTestBroker(t *testing.T) *NATSBroker {
 	t.Helper()
 
-	dbURL := os.Getenv("DATABASE_URL")
-	if dbURL == "" {
-		dbURL = "postgres://postgres:postgres@localhost:5432/deposits_db?sslmode=disable"
-	}
-	natsURL := os.Getenv("NATS_URL")
-	if natsURL == "" {
-		natsURL = "nats://localhost:4222"
-	}
+	dbURL := testenv.DatabaseURL(t)
+	natsURL := testenv.NATSURL(t)
 
 	ctx := context.Background()
 	nopLogger := zap.NewNop()

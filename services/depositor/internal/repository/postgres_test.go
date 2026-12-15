@@ -4,13 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/alihojaty/reliable-deposit-processor/pkg/domain"
+	"github.com/alihojaty/reliable-deposit-processor/pkg/testenv"
 	"github.com/shopspring/decimal"
 	"go.uber.org/zap"
 )
@@ -18,10 +18,7 @@ import (
 func setupTestRepo(t *testing.T) *PostgresRepository {
 	t.Helper()
 
-	dbURL := os.Getenv("DATABASE_URL")
-	if dbURL == "" {
-		dbURL = "postgres://postgres:postgres@localhost:5432/deposits_db?sslmode=disable"
-	}
+	dbURL := testenv.DatabaseURL(t)
 
 	migrationsPath := "file://../../migrations"
 	ctx := context.Background()

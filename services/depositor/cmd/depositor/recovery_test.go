@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,6 +12,7 @@ import (
 
 	"github.com/alihojaty/reliable-deposit-processor/pkg/broker"
 	"github.com/alihojaty/reliable-deposit-processor/pkg/domain"
+	"github.com/alihojaty/reliable-deposit-processor/pkg/testenv"
 	"github.com/alihojaty/reliable-deposit-processor/services/depositor/internal/metrics"
 	"github.com/alihojaty/reliable-deposit-processor/services/depositor/internal/repository"
 	"github.com/alihojaty/reliable-deposit-processor/services/depositor/internal/worker"
@@ -44,14 +44,8 @@ func (f *flakyRepository) Close() error {
 }
 
 func TestEndToEnd_CrashRecovery_ZeroDataLossAndZeroDoubleSpend(t *testing.T) {
-	dbURL := os.Getenv("DATABASE_URL")
-	if dbURL == "" {
-		dbURL = "postgres://postgres:postgres@localhost:5432/deposits_db?sslmode=disable"
-	}
-	natsURL := os.Getenv("NATS_URL")
-	if natsURL == "" {
-		natsURL = "nats://localhost:4222"
-	}
+	dbURL := testenv.DatabaseURL(t)
+	natsURL := testenv.NATSURL(t)
 
 	ctx := context.Background()
 	nopLogger := zap.NewNop()
