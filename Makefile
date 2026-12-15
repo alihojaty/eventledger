@@ -200,7 +200,7 @@ scale:
 	docker compose -f $(COMPOSE_FILE) up --build -d --scale depositor=2
 
 loadgen:
-	go run ./services/gateway/cmd/loadgen -url http://localhost:8081 -api-key-file $(SECRETS_DIR)/api_key -requests 2000 -concurrency 200
+	go run ./services/gateway/cmd/loadgen -url https://localhost:8081 -ca-file $(TLS_DIR)/ca.crt -api-key-file $(SECRETS_DIR)/api_key -requests 2000 -concurrency 200
 
 publisher-stats:
 	@echo "==> Querying /stats on all running publisher containers (port 8090):"
@@ -218,7 +218,7 @@ chaos-500k: build-loadgen
 	echo "==> Starting 500,000 request validation run (RUN_ID=$$RUN_ID) with live chaos..."; \
 	./scripts/chaos.sh & \
 	CHAOS_PID=$$!; \
-	./bin/loadgen -url http://localhost:8081 -api-key-file $(SECRETS_DIR)/api_key -run-id "$$RUN_ID" -requests 500000 -concurrency 256; \
+	./bin/loadgen -url https://localhost:8081 -ca-file $(TLS_DIR)/ca.crt -api-key-file $(SECRETS_DIR)/api_key -run-id "$$RUN_ID" -requests 500000 -concurrency 256; \
 	kill "$$CHAOS_PID" >/dev/null 2>&1 || true; \
 	./scripts/verify_phase3.sh "$$RUN_ID" 500000
 
@@ -227,7 +227,7 @@ chaos-5m: build-loadgen
 	echo "==> Starting 5,000,000 request production run (RUN_ID=$$RUN_ID) with live chaos..."; \
 	./scripts/chaos.sh & \
 	CHAOS_PID=$$!; \
-	./bin/loadgen -url http://localhost:8081 -api-key-file $(SECRETS_DIR)/api_key -run-id "$$RUN_ID" -requests 5000000 -concurrency 256; \
+	./bin/loadgen -url https://localhost:8081 -ca-file $(TLS_DIR)/ca.crt -api-key-file $(SECRETS_DIR)/api_key -run-id "$$RUN_ID" -requests 5000000 -concurrency 256; \
 	kill "$$CHAOS_PID" >/dev/null 2>&1 || true; \
 	./scripts/verify_phase3.sh "$$RUN_ID" 5000000
 

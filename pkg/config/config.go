@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"strings"
@@ -55,6 +56,15 @@ type Config struct {
 	RateLimitBurst     int           `env:"RATE_LIMIT_BURST" envDefault:"200"`
 	GRPCMaxAttempts    int           `env:"GRPC_MAX_ATTEMPTS" envDefault:"3"`
 	GRPCRetryBackoff   time.Duration `env:"GRPC_RETRY_BACKOFF" envDefault:"50ms"`
+
+	// Public HTTPS for the gateway. Both files must be set together; empty means plain HTTP.
+	GatewayTLSCertFile string `env:"GATEWAY_TLS_CERT_FILE"`
+	GatewayTLSKeyFile  string `env:"GATEWAY_TLS_KEY_FILE"`
+	// Reverse proxies (IPs/CIDRs) allowed to set X-Forwarded-For. Empty trusts none.
+	GatewayTrustedProxies []string `env:"GATEWAY_TRUSTED_PROXIES" envSeparator:","`
+	// Failed authentications answered with 401 per client IP before switching to 429.
+	AuthFailureRPS   float64 `env:"AUTH_FAILURE_RPS" envDefault:"10"`
+	AuthFailureBurst int     `env:"AUTH_FAILURE_BURST" envDefault:"20"`
 
 	MTLSEnabled bool   `env:"MTLS_ENABLED" envDefault:"false"`
 	TLSCertFile string `env:"TLS_CERT_FILE"`
@@ -177,6 +187,20 @@ func (c *Config) validate() error {
 	}
 	if c.MTLSEnabled && (c.TLSCertFile == "" || c.TLSKeyFile == "" || c.TLSCAFile == "") {
 		return fmt.Errorf("MTLS_ENABLED=true requires TLS_CERT_FILE, TLS_KEY_FILE and TLS_CA_FILE")
+	}
+	if (c.GatewayTLSCertFile == "") != (c.GatewayTLSKeyFile == "") {
+		return fmt.Errorf("GATEWAY_TLS_CERT_FILE and GATEWAY_TLS_KEY_FILE must be configured together")
+	}
+	if c.RateLimitRPS <= 0 || c.RateLimitBurst <= 0 {
+		return fmt.Errorf("RATE_LIMIT_RPS and RATE_LIMIT_BURST must be greater than 0")
+	}
+	for _, p := range c.GatewayTrustedProxies {
+		p = strings.TrimSpace(p)
+		if net.ParseIP(p) == nil {
+			if _, _, err := net.ParseCIDR(p); err != nil {
+				return fmt.Errorf("GATEWAY_TRUSTED_PROXIES entry %q is not an IP or CIDR", p)
+			}
+		}
 	}
 	return nil
 }

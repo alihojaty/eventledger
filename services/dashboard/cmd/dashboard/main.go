@@ -95,6 +95,13 @@ func main() {
 	srv := server.NewDashboardServer(nc, db, gatewayURL, apiKey)
 	srv.SetMetrics(dashMetrics)
 	srv.SetAdminToken(adminToken)
+	if caFile := os.Getenv("GATEWAY_CA_FILE"); caFile != "" {
+		if err := srv.SetGatewayCA(caFile); err != nil {
+			log.Fatal("Failed to load GATEWAY_CA_FILE", zap.Error(err))
+		}
+	} else if strings.HasPrefix(gatewayURL, "https://") {
+		log.Warn("GATEWAY_URL is https but GATEWAY_CA_FILE is not set; the gateway certificate must chain to a system CA")
+	}
 	if err := srv.StartNATSListener(ctx); err != nil {
 		log.Warn("Initial NATS listener registration delayed", zap.Error(err))
 	}

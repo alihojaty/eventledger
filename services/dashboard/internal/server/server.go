@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -25,6 +26,7 @@ import (
 	"time"
 
 	"github.com/alihojaty/reliable-deposit-processor/pkg/domain"
+	"github.com/alihojaty/reliable-deposit-processor/pkg/tlscfg"
 	"github.com/alihojaty/reliable-deposit-processor/services/dashboard/internal/metrics"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -202,6 +204,8 @@ type DashboardServer struct {
 	js             jetstream.JetStream
 	db             *sql.DB
 	gatewayURL     string
+	gatewayScheme  string
+	gatewayTLS     *tls.Config
 	gatewayHost    string
 	gatewayPort    string
 	publisherHost  string
@@ -261,7 +265,11 @@ func NewDashboardServer(nc *nats.Conn, db *sql.DB, extra ...string) *DashboardSe
 
 	gwHost := "gateway"
 	gwPort := "8081"
+	gwScheme := "http"
 	if parsedGW, err := url.Parse(gwURL); err == nil && parsedGW.Host != "" {
+		if parsedGW.Scheme == "https" {
+			gwScheme = "https"
+		}
 		if h, p, splitErr := net.SplitHostPort(parsedGW.Host); splitErr == nil {
 			gwHost = h
 			gwPort = p
@@ -290,6 +298,7 @@ func NewDashboardServer(nc *nats.Conn, db *sql.DB, extra ...string) *DashboardSe
 		js:            js,
 		db:            db,
 		gatewayURL:    strings.TrimRight(gwURL, "/"),
+		gatewayScheme: gwScheme,
 		gatewayHost:   gwHost,
 		gatewayPort:   gwPort,
 		publisherHost: pubHost,
@@ -327,6 +336,22 @@ func (s *DashboardServer) SetAdminToken(token string) {
 	s.adminTokenSet = token != ""
 	s.adminTokenHash = sha256.Sum256([]byte(token))
 	clear(s.sessions)
+}
+
+// SetGatewayCA makes every request to the gateway trust only the CA in caFile. The certificate is
+// verified against the gateway host name even when replicas are addressed by IP.
+func (s *DashboardServer) SetGatewayCA(caFile string) error {
+	cfg, err := tlscfg.ClientTrustConfig(caFile)
+	if err != nil {
+		return err
+	}
+	cfg.ServerName = s.gatewayHost
+	s.gatewayTLS = cfg
+
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = cfg
+	s.httpClient = &http.Client{Timeout: 3 * time.Second, Transport: transport}
+	return nil
 }
 
 // SetSimulationAllowed enables or disables the simulated deposit generator controls.
@@ -934,7 +959,7 @@ func (s *DashboardServer) fetchGatewayTelemetry(ctx context.Context) GatewayTele
 			for _, ip := range ips {
 				if _, ok := seen[ip]; !ok {
 					seen[ip] = struct{}{}
-					targetURLs = append(targetURLs, fmt.Sprintf("http://%s/stats", net.JoinHostPort(ip, s.gatewayPort)))
+					targetURLs = append(targetURLs, fmt.Sprintf("%s://%s/stats", s.gatewayScheme, net.JoinHostPort(ip, s.gatewayPort)))
 				}
 			}
 		}
@@ -1722,6 +1747,7 @@ func (s *DashboardServer) handleGatewayLoadGen(w http.ResponseWriter, r *http.Re
 			MaxIdleConns:        cfg.Concurrency * 2,
 			MaxIdleConnsPerHost: cfg.Concurrency * 2,
 			IdleConnTimeout:     30 * time.Second,
+			TLSClientConfig:     s.gatewayTLS,
 		},
 	}
 	defer client.CloseIdleConnections()

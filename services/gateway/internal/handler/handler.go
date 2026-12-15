@@ -236,6 +236,27 @@ func WithMTLSEnabled(enabled bool) GatewayOption {
 	}
 }
 
+// WithTrustedProxies sets the reverse proxies (IPs or CIDRs) whose X-Forwarded-For headers are
+// trusted for the client IP. By default no proxy is trusted, so the header cannot be spoofed.
+func WithTrustedProxies(proxies []string) GatewayOption {
+	return func(h *GatewayHandler) {
+		h.trustedProxies = append([]string(nil), proxies...)
+	}
+}
+
+// WithAuthFailureLimit caps how many failed authentications per second (with burst) a single
+// client IP receives a 401 for; excess failures get 429 without further processing. Requests
+// with a valid key are never affected, so one client cannot lock others out.
+func WithAuthFailureLimit(rps float64, burst int) GatewayOption {
+	return func(h *GatewayHandler) {
+		if rps <= 0 || burst <= 0 {
+			h.authFailLimiter = nil
+			return
+		}
+		h.authFailLimiter = ratelimit.NewKeyRateLimiter(rps, burst)
+	}
+}
+
 func WithMetrics(m *metrics.GatewayMetrics) GatewayOption {
 	return func(h *GatewayHandler) {
 		if m != nil {
@@ -251,10 +272,13 @@ type GatewayHandler struct {
 	apiKeyHash   [32]byte
 	reqTimeout   time.Duration
 	limiter      *ratelimit.KeyRateLimiter
-	idemGuard    *idempotencyPayloadGuard
-	mtlsEnabled  bool
-	metrics      *metrics.GatewayMetrics
-	logger       *zap.Logger
+	// authFailLimiter throttles failed authentications per client IP.
+	authFailLimiter *ratelimit.KeyRateLimiter
+	trustedProxies  []string
+	idemGuard       *idempotencyPayloadGuard
+	mtlsEnabled     bool
+	metrics         *metrics.GatewayMetrics
+	logger          *zap.Logger
 
 	readyProbeMu     sync.Mutex
 	cachedReady      atomic.Bool
@@ -278,6 +302,8 @@ func NewGatewayHandler(
 		reqTimeout:   reqTimeout,
 		idemGuard:    newIdempotencyPayloadGuard(),
 		logger:       logger,
+		// Default: at most 10 failed authentications per second (burst 20) per client IP.
+		authFailLimiter: ratelimit.NewKeyRateLimiter(10, 20),
 	}
 	for _, opt := range opts {
 		opt(h)
@@ -301,7 +327,12 @@ func (h *GatewayHandler) IncGRPCRetry() {
 func (h *GatewayHandler) NewRouter() *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
-	r.Use(gin.Recovery())
+	// gin trusts every proxy by default, which lets any client spoof X-Forwarded-For.
+	if err := r.SetTrustedProxies(h.trustedProxies); err != nil {
+		h.logger.Error("Invalid trusted proxy list; trusting no proxies", zap.Error(err))
+		_ = r.SetTrustedProxies(nil)
+	}
+	r.Use(gin.CustomRecoveryWithWriter(io.Discard, h.recoverPanic))
 	r.Use(h.requestIDMetricsAndLoggerMiddleware())
 
 	r.GET("/healthz", h.handleHealthz)
@@ -358,12 +389,29 @@ func (h *GatewayHandler) requestIDMetricsAndLoggerMiddleware() gin.HandlerFunc {
 	}
 }
 
+// recoverPanic replaces gin's default recovery, which dumps request headers (including
+// X-API-Key) into the log; only the panic value and route are logged here.
+func (h *GatewayHandler) recoverPanic(c *gin.Context, recovered any) {
+	h.logger.Error("Recovered from panic in HTTP handler",
+		zap.String("request_id", c.GetString("request_id")),
+		zap.String("route", c.FullPath()),
+		zap.Any("panic", recovered),
+	)
+	respondError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "unexpected internal error")
+	c.Abort()
+}
+
 func (h *GatewayHandler) authMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		provided := c.GetHeader(HeaderAPIKey)
 		providedHash := sha256.Sum256([]byte(provided))
 		if len(h.apiKey) == 0 || subtle.ConstantTimeCompare(providedHash[:], h.apiKeyHash[:]) != 1 {
 			h.metrics.RecordDepositResult(metrics.ResultUnauthorized)
+			if h.authFailLimiter != nil && !h.authFailLimiter.Allow("authfail:"+c.ClientIP()) {
+				respondError(c, http.StatusTooManyRequests, "TOO_MANY_AUTH_FAILURES", "too many failed authentication attempts")
+				c.Abort()
+				return
+			}
 			respondError(c, http.StatusUnauthorized, "UNAUTHORIZED", "missing or invalid X-API-Key header")
 			c.Abort()
 			return

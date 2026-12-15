@@ -311,18 +311,35 @@ services:
         uid: "10001"
         gid: "10001"
         mode: 0400
+      - source: deposit_gateway_https_tls_crt
+        target: gateway_https_tls_crt
+      - source: deposit_gateway_https_tls_key
+        target: gateway_https_tls_key
+        uid: "10001"
+        gid: "10001"
+        mode: 0400
     stop_grace_period: 15s
     environment:
       IMAGE_TAG: ${IMAGE_TAG}
       GATEWAY_PORT: "8081"
       METRICS_PORT: "9090"
+      # Public endpoint is HTTPS only: X-API-Key never travels in clear text. Replace the
+      # certificate with one from a public CA (or terminate TLS at a proxy) for external clients.
+      GATEWAY_TLS_CERT_FILE: /run/secrets/gateway_https_tls_crt
+      GATEWAY_TLS_KEY_FILE: /run/secrets/gateway_https_tls_key
       PUBLISHER_GRPC_ADDR: publisher:50051
       DNS_REFRESH_INTERVAL: 2s
       API_KEY_FILE: /run/secrets/api_key
       REQUEST_TIMEOUT: 3s
       SHUTDOWN_TIMEOUT: 10s
-      RATE_LIMIT_RPS: "200000"
-      RATE_LIMIT_BURST: "50000"
+      # Per API key and per replica (4 replicas => ~30k req/s per key in total). Size it to the
+      # client's contract; it was previously 200000/50000, i.e. effectively unlimited.
+      RATE_LIMIT_RPS: "7500"
+      RATE_LIMIT_BURST: "3000"
+      # Failed authentications per client IP before 429. Behind the Swarm ingress mesh all clients
+      # share the ingress IP; set GATEWAY_TRUSTED_PROXIES when a proxy forwards client IPs.
+      AUTH_FAILURE_RPS: "10"
+      AUTH_FAILURE_BURST: "20"
       GRPC_MAX_ATTEMPTS: "3"
       GRPC_RETRY_BACKOFF: 50ms
       # mTLS 1.3 to the publisher with a client certificate from the private CA.
@@ -332,7 +349,7 @@ services:
       TLS_CA_FILE: /run/secrets/tls_ca_crt
       LOG_LEVEL: warn
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8081/healthz || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- --ca-certificate=/run/secrets/tls_ca_crt https://localhost:8081/healthz || exit 1"]
       interval: 5s
       timeout: 3s
       retries: 3
@@ -376,6 +393,8 @@ services:
         target: dashboard_admin_token
       - source: deposit_nats_dashboard_password
         target: nats_password
+      - source: deposit_tls_ca_crt
+        target: tls_ca_crt
     stop_grace_period: 10s
     environment:
       IMAGE_TAG: ${IMAGE_TAG}
@@ -388,7 +407,8 @@ services:
       NATS_URL: nats://nats:4222
       NATS_USER: dashboard
       NATS_PASSWORD_FILE: /run/secrets/nats_password
-      GATEWAY_URL: http://gateway:8081
+      GATEWAY_URL: https://gateway:8081
+      GATEWAY_CA_FILE: /run/secrets/tls_ca_crt
       API_KEY_FILE: /run/secrets/api_key
       # Mutating actions require POST /api/login with this token (stored in .secrets/).
       DASHBOARD_ADMIN_TOKEN_FILE: /run/secrets/dashboard_admin_token

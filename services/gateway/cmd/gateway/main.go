@@ -160,6 +160,8 @@ func main() {
 		handler.WithRateLimiter(limiter),
 		handler.WithMTLSEnabled(cfg.MTLSEnabled),
 		handler.WithMetrics(gwMetrics),
+		handler.WithTrustedProxies(cfg.GatewayTrustedProxies),
+		handler.WithAuthFailureLimit(cfg.AuthFailureRPS, cfg.AuthFailureBurst),
 	)
 
 	srv := &http.Server{
@@ -170,6 +172,17 @@ func main() {
 		WriteTimeout:      cfg.RequestTimeout + 5*time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,
+	}
+
+	httpsEnabled := cfg.GatewayTLSCertFile != ""
+	if httpsEnabled {
+		tlsCfg, err := tlscfg.HTTPSServerConfig(cfg.GatewayTLSCertFile, cfg.GatewayTLSKeyFile)
+		if err != nil {
+			log.Fatal("Failed to configure gateway HTTPS", zap.Error(err))
+		}
+		srv.TLSConfig = tlsCfg
+	} else {
+		log.Warn("GATEWAY_TLS_CERT_FILE is not set: serving plain HTTP, X-API-Key travels unencrypted (local development only)")
 	}
 
 	sigCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -187,8 +200,15 @@ func main() {
 			zap.Bool("mtls_enabled", cfg.MTLSEnabled),
 			zap.Float64("rate_limit_rps", cfg.RateLimitRPS),
 			zap.Int("rate_limit_burst", cfg.RateLimitBurst),
+			zap.Bool("https_enabled", httpsEnabled),
 		)
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		var err error
+		if httpsEnabled {
+			err = srv.ListenAndServeTLS("", "")
+		} else {
+			err = srv.ListenAndServe()
+		}
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatal("Gateway HTTP server error", zap.Error(err))
 		}
 	}()

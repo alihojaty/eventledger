@@ -37,6 +37,7 @@ func (f *fakePublisherServer) PublishDeposit(ctx context.Context, req *depositv1
 func setupBufconnGatewayWithMetrics(
 	t *testing.T,
 	fn func(ctx context.Context, req *depositv1.PublishDepositRequest) (*depositv1.PublishDepositResponse, error),
+	extra ...GatewayOption,
 ) (http.Handler, *metrics.GatewayMetrics) {
 	t.Helper()
 
@@ -78,7 +79,7 @@ func setupBufconnGatewayWithMetrics(
 		"secret-test-key",
 		500*time.Millisecond,
 		zap.NewNop(),
-		WithMetrics(gwMetrics),
+		append([]GatewayOption{WithMetrics(gwMetrics)}, extra...)...,
 	)
 	return gw.NewRouter(), gwMetrics
 }
@@ -314,5 +315,53 @@ func TestGateway_GRPCErrorMapping_503And504(t *testing.T) {
 	}
 	if got := testutil.ToFloat64(gwMetrics504.DepositRequestsTotal.WithLabelValues(metrics.ResultUpstreamTimeout)); got != 1 {
 		t.Errorf("expected upstream_timeout == 1, got %v", got)
+	}
+}
+
+func sendDeposit(router http.Handler, apiKey, idemKey, remoteAddr, forwardedFor string) int {
+	req := httptest.NewRequest(http.MethodPost, "/v1/deposits", strings.NewReader(`{"user_id":7,"currency":"USDT","amount":"10.5"}`))
+	req.Header.Set(HeaderAPIKey, apiKey)
+	req.Header.Set(HeaderIdempotencyKey, idemKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = remoteAddr
+	if forwardedFor != "" {
+		req.Header.Set("X-Forwarded-For", forwardedFor)
+	}
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	return w.Code
+}
+
+// H10: failed authentications are throttled per client, valid keys are never locked out.
+func TestGateway_AuthFailuresAreThrottledButValidKeysPass(t *testing.T) {
+	router, _ := setupBufconnGatewayWithMetrics(t, func(context.Context, *depositv1.PublishDepositRequest) (*depositv1.PublishDepositResponse, error) {
+		return &depositv1.PublishDepositResponse{StreamSequence: 1}, nil
+	}, WithAuthFailureLimit(0.001, 2))
+
+	const attacker = "203.0.113.7:40000"
+	codes := []int{
+		sendDeposit(router, "wrong-1", "evt-a1", attacker, ""),
+		sendDeposit(router, "wrong-2", "evt-a2", attacker, ""),
+		sendDeposit(router, "wrong-3", "evt-a3", attacker, ""),
+	}
+	if codes[0] != http.StatusUnauthorized || codes[1] != http.StatusUnauthorized || codes[2] != http.StatusTooManyRequests {
+		t.Fatalf("expected 401, 401, 429 for repeated failures, got %v", codes)
+	}
+
+	if code := sendDeposit(router, "secret-test-key", "evt-valid-1", attacker, ""); code != http.StatusAccepted {
+		t.Fatalf("a valid key from the same client must not be locked out, got %d", code)
+	}
+}
+
+// H10: X-Forwarded-For is not trusted by default, so it cannot be rotated to evade throttling.
+func TestGateway_XForwardedForIsNotTrustedByDefault(t *testing.T) {
+	router, _ := setupBufconnGatewayWithMetrics(t, nil, WithAuthFailureLimit(0.001, 1))
+
+	const attacker = "203.0.113.9:40000"
+	if code := sendDeposit(router, "wrong", "evt-x1", attacker, "198.51.100.1"); code != http.StatusUnauthorized {
+		t.Fatalf("first failure: expected 401, got %d", code)
+	}
+	if code := sendDeposit(router, "wrong", "evt-x2", attacker, "198.51.100.2"); code != http.StatusTooManyRequests {
+		t.Fatalf("spoofed X-Forwarded-For must not reset the throttle: expected 429, got %d", code)
 	}
 }

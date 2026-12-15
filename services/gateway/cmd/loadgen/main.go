@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/alihojaty/reliable-deposit-processor/pkg/tlscfg"
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 )
@@ -169,7 +171,18 @@ func main() {
 	reqTimeout := flag.Duration("req-timeout", 5*time.Second, "Per-HTTP-request timeout")
 	initialBackoff := flag.Duration("initial-backoff", 30*time.Millisecond, "Initial retry backoff on 429/5xx/network errors")
 	timelineFile := flag.String("timeline-log", "loadgen-timeline.log", "File path to write timestamped RPS & 5xx timeline")
+	caFile := flag.String("ca-file", getEnv("GATEWAY_CA_FILE", ""), "CA certificate that signed the gateway HTTPS certificate (for https:// URLs)")
 	flag.Parse()
+
+	var tlsConfig *tls.Config
+	if *caFile != "" {
+		cfg, err := tlscfg.ClientTrustConfig(*caFile)
+		if err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "Failed to load -ca-file: %v\n", err)
+			os.Exit(1)
+		}
+		tlsConfig = cfg
+	}
 
 	if *apiKey == "" && *apiKeyFile != "" {
 		if b, err := os.ReadFile(*apiKeyFile); err == nil {
@@ -209,6 +222,7 @@ func main() {
 			MaxConnsPerHost:     *concurrency * 2,
 			IdleConnTimeout:     60 * time.Second,
 			DisableCompression:  true,
+			TLSClientConfig:     tlsConfig,
 		},
 	}
 
