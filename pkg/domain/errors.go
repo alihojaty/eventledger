@@ -11,6 +11,10 @@ var ErrDuplicateEvent = errors.New("duplicate deposit event")
 // amount. Such a message must never be credited and must never be silently acknowledged.
 var ErrIdempotencyConflict = errors.New("event_id already recorded with a different payload")
 
+// ErrPersistenceRejected means the database permanently rejected this deposit (a data or
+// constraint error that retrying cannot fix). It must be dead-lettered, not retried forever.
+var ErrPersistenceRejected = errors.New("deposit permanently rejected by the database")
+
 type InvalidMessageError struct {
 	EventID string
 	Reason  string

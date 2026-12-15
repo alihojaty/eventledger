@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/alihojaty/reliable-deposit-processor/pkg/dbx"
 	"github.com/alihojaty/reliable-deposit-processor/pkg/domain"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/shopspring/decimal"
 	"go.uber.org/zap"
 )
@@ -19,7 +21,10 @@ const (
 	batchWaitDelay       = 2 * time.Millisecond
 	batchFlushers        = 4
 	batchQueryTimeout    = 10 * time.Second
-	settlementBatchLimit = 100_000
+	settlementBatchLimit = int64(100_000)
+	// settlementMinBatch is the smallest batch the adaptive settlement shrinks to after timeouts.
+	settlementMinBatch     = int64(1_000)
+	settlementQueryTimeout = 15 * time.Second
 )
 
 type DepositRepository interface {
@@ -102,6 +107,8 @@ type PostgresRepository struct {
 	// flushersDone is closed once every flusher goroutine has exited; requests still queued then
 	// can no longer be answered and must not wait forever.
 	flushersDone chan struct{}
+	// settleLimit is the current adaptive settlement batch size.
+	settleLimit atomic.Int64
 }
 
 // ErrRepositoryClosing is returned for deposits submitted while (or after) the repository closes.
@@ -365,6 +372,10 @@ func (r *PostgresRepository) executeBatch(batch []*batchRequest, ws *flusherWork
 		if r.batchObserver != nil {
 			r.batchObserver.RecordIngestBatch(n, time.Since(start), true)
 		}
+		if isPermanentDataError(err) {
+			r.isolateRejectedRows(ws, err)
+			return
+		}
 		for _, req := range ws.activeBatch {
 			req.errCh <- fmt.Errorf("failed to execute deposit ingestion batch: %w", err)
 		}
@@ -440,6 +451,40 @@ func (r *PostgresRepository) executeBatch(batch []*batchRequest, ws *flusherWork
 	}
 }
 
+// isPermanentDataError reports database errors that retrying cannot fix: data exceptions
+// (SQLSTATE class 22) and integrity constraint violations (class 23).
+func isPermanentDataError(err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || len(pgErr.Code) < 2 {
+		return false
+	}
+	switch pgErr.Code[:2] {
+	case "22", "23":
+		return true
+	default:
+		return false
+	}
+}
+
+// isolateRejectedRows handles a batch that failed with a permanent data error. One bad row must not
+// fail its 255 neighbours forever (they would be redelivered and re-batched with it again), so the
+// rows are retried one by one: valid rows are stored, the culprit gets ErrPersistenceRejected.
+func (r *PostgresRepository) isolateRejectedRows(ws *flusherWorkspace, batchErr error) {
+	if len(ws.activeBatch) == 1 {
+		ws.activeBatch[0].errCh <- fmt.Errorf("%w: %v", domain.ErrPersistenceRejected, batchErr)
+		return
+	}
+	r.logger.Warn("Ingestion batch rejected by a data error; retrying its rows individually",
+		zap.Int("batch_size", len(ws.activeBatch)),
+		zap.Error(batchErr),
+	)
+	requests := append([]*batchRequest(nil), ws.activeBatch...)
+	single := newFlusherWorkspace()
+	for _, req := range requests {
+		r.executeBatch([]*batchRequest{req}, single)
+	}
+}
+
 // findConflictingEvents records in ws.conflictingIDs every non-inserted event whose stored row has a
 // different user_id, currency or amount than the incoming event.
 func (r *PostgresRepository) findConflictingEvents(ctx context.Context, ws *flusherWorkspace) error {
@@ -478,30 +523,70 @@ func (r *PostgresRepository) findConflictingEvents(ctx context.Context, ws *flus
 	return rows.Err()
 }
 
+// SettlePendingDeposits settles every pending deposit in batches. The batch size adapts: a batch
+// that times out is retried at half the size (down to settlementMinBatch), so a large backlog on a
+// slow disk cannot make every cycle time out and roll back forever.
 func (r *PostgresRepository) SettlePendingDeposits(ctx context.Context) (int64, error) {
-	var totalSettled int64
+	return settleAdaptively(ctx, &r.settleLimit, r.settleOnce, r.logger)
+}
 
+func (r *PostgresRepository) settleOnce(ctx context.Context, limit int64) (int64, error) {
+	qCtx, cancel := context.WithTimeout(ctx, settlementQueryTimeout)
+	defer cancel()
+	var settled int64
+	err := r.db.QueryRowContext(qCtx, "SELECT settle_pending_deposits($1)", limit).Scan(&settled)
+	return settled, err
+}
+
+func isQueryTimeout(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "57014" // query_canceled (statement timeout)
+}
+
+// settleAdaptively drives settle(limit) until the backlog is drained, halving the limit on
+// timeouts and growing it back (doubling, up to settlementBatchLimit) once a pass drains the backlog.
+func settleAdaptively(
+	ctx context.Context,
+	limit *atomic.Int64,
+	settle func(ctx context.Context, limit int64) (int64, error),
+	logger *zap.Logger,
+) (int64, error) {
+	var total int64
 	for {
 		if err := ctx.Err(); err != nil {
-			return totalSettled, err
+			return total, err
+		}
+		current := limit.Load()
+		if current <= 0 {
+			current = settlementBatchLimit
+			limit.Store(current)
 		}
 
-		qCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		var batchSettled int64
-		err := r.db.QueryRowContext(qCtx, "SELECT settle_pending_deposits($1)", settlementBatchLimit).Scan(&batchSettled)
-		cancel()
-
+		settled, err := settle(ctx, current)
 		if err != nil {
-			return totalSettled, fmt.Errorf("failed to execute settle_pending_deposits PL/pgSQL function: %w", err)
+			if isQueryTimeout(err) && ctx.Err() == nil && current > settlementMinBatch {
+				next := max(current/2, settlementMinBatch)
+				limit.Store(next)
+				logger.Warn("Settlement batch timed out and was rolled back; retrying with a smaller batch",
+					zap.Int64("batch_limit", current),
+					zap.Int64("next_batch_limit", next),
+				)
+				continue
+			}
+			return total, fmt.Errorf("failed to execute settle_pending_deposits PL/pgSQL function: %w", err)
 		}
 
-		totalSettled += batchSettled
-		if batchSettled < int64(settlementBatchLimit) {
-			break
+		total += settled
+		if settled < current {
+			if current < settlementBatchLimit {
+				limit.Store(min(current*2, settlementBatchLimit))
+			}
+			return total, nil
 		}
 	}
-
-	return totalSettled, nil
 }
 
 func (r *PostgresRepository) GetBalance(ctx context.Context, userID int, currency string) (decimal.Decimal, error) {

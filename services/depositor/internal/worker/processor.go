@@ -169,6 +169,11 @@ func (p *Processor) HandleMessage(workerID int, msg JetStreamMessage) {
 			return
 		}
 
+		if errors.Is(err, domain.ErrPersistenceRejected) {
+			p.moveToDLQ(workerID, msg, rawPayload, event.EventID, "PERSISTENCE_REJECTED", err.Error())
+			return
+		}
+
 		if errors.Is(err, domain.ErrIdempotencyConflict) {
 			p.metrics.IncConflict()
 			p.moveToDLQ(workerID, msg, rawPayload, event.EventID, "IDEMPOTENCY_CONFLICT",
@@ -194,18 +199,20 @@ func (p *Processor) HandleMessage(workerID int, msg JetStreamMessage) {
 		}
 
 		p.metrics.IncRetried()
+		delay, deliveries := p.retryDelay(msg)
 		p.logger.Error("Temporary failure",
 			zap.Int("worker_id", workerID),
 			zap.String("event_id", event.EventID),
+			zap.Uint64("deliveries", deliveries),
 			zap.Error(err),
 		)
 		p.logger.Info("Retry started",
 			zap.Int("worker_id", workerID),
 			zap.String("event_id", event.EventID),
-			zap.Duration("retry_after", p.retryInterval),
+			zap.Duration("retry_after", delay),
 		)
 
-		if nakErr := msg.NakWithDelay(p.retryInterval); nakErr != nil {
+		if nakErr := msg.NakWithDelay(delay); nakErr != nil {
 			p.logger.Error("Failed to NakWithDelay message after temporary failure",
 				zap.Int("worker_id", workerID),
 				zap.String("event_id", event.EventID),
@@ -244,6 +251,27 @@ func (p *Processor) HandleMessage(workerID int, msg JetStreamMessage) {
 		zap.String("currency", event.Currency),
 		zap.String("amount", event.Amount.String()),
 	)
+}
+
+// maxRetryDelay caps the exponential redelivery backoff for temporary failures.
+const maxRetryDelay = 2 * time.Minute
+
+// retryDelay doubles the NAK delay with every redelivery (retryInterval, 2x, 4x, ... up to
+// maxRetryDelay). Transient failures (database or broker outage) are retried indefinitely without
+// data loss, but a long outage no longer hammers the database every few seconds with every pending
+// message. Permanent errors never get here: they are dead-lettered.
+func (p *Processor) retryDelay(msg JetStreamMessage) (time.Duration, uint64) {
+	var deliveries uint64
+	if metaProvider, ok := msg.(JetStreamMetadataProvider); ok {
+		if meta, err := metaProvider.Metadata(); err == nil && meta != nil {
+			deliveries = meta.NumDelivered
+		}
+	}
+	delay := p.retryInterval
+	for i := uint64(1); i < deliveries && delay < maxRetryDelay; i++ {
+		delay *= 2
+	}
+	return min(delay, maxRetryDelay), deliveries
 }
 
 func (p *Processor) handleInvalidMessage(

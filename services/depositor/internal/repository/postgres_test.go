@@ -456,3 +456,47 @@ func TestProcessDeposit_DuringAndAfterCloseNeverHangs(t *testing.T) {
 		t.Fatalf("after Close: expected ErrRepositoryClosing, got %v", err)
 	}
 }
+
+// Audit finding M3: one row the database rejects (check constraint) no longer fails the whole
+// batch; its neighbours are stored and only the culprit gets ErrPersistenceRejected.
+func TestProcessDeposit_PoisonRowIsIsolatedFromItsBatch(t *testing.T) {
+	repo := setupTestRepo(t)
+	ctx := context.Background()
+
+	results := make(chan error, 40)
+	var wg sync.WaitGroup
+	for i := 0; i < 40; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			userID := 5
+			if i == 17 {
+				userID = 0 // violates CHECK (user_id > 0); bypasses domain validation on purpose
+			}
+			err := repo.ProcessDeposit(ctx, &domain.DepositEvent{EventID: fmt.Sprintf("evt-poison-%d", i), UserID: userID,
+				Currency: domain.CurrencyUSDT, Amount: decimal.RequireFromString("1"), CreatedAt: time.Now().UTC()})
+			if i == 17 {
+				if !errors.Is(err, domain.ErrPersistenceRejected) {
+					results <- fmt.Errorf("poison row: expected ErrPersistenceRejected, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				results <- fmt.Errorf("valid row %d failed: %w", i, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(results)
+	for err := range results {
+		t.Fatal(err)
+	}
+
+	var stored int
+	if err := repo.DB().QueryRowContext(ctx, "SELECT count(*) FROM deposits WHERE event_id LIKE 'evt-poison-%'").Scan(&stored); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if stored != 39 {
+		t.Fatalf("expected the 39 valid rows stored, got %d", stored)
+	}
+}

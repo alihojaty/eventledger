@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -420,5 +421,50 @@ func TestProcessor_StopAcceptingIsRaceFreeAndNaksLateMessages(t *testing.T) {
 	}
 	if naked == 0 {
 		t.Fatal("expected messages arriving after StopAccepting to be NAKed")
+	}
+}
+
+type redeliveredMsg struct {
+	mockMsg
+	delivered uint64
+}
+
+func (m *redeliveredMsg) Subject() string { return "deposits.events" }
+func (m *redeliveredMsg) Metadata() (*jetstream.MsgMetadata, error) {
+	return &jetstream.MsgMetadata{NumDelivered: m.delivered, Stream: "DEPOSITS"}, nil
+}
+
+// Audit finding M3: transient failures back off exponentially with the delivery count.
+func TestProcessor_TemporaryFailure_BacksOffExponentially(t *testing.T) {
+	payload := []byte(`{"event_id":"evt-backoff","user_id":1,"currency":"USDT","amount":"1","created_at":"2026-10-04T10:00:00Z"}`)
+	cases := map[uint64]time.Duration{1: 5 * time.Second, 2: 10 * time.Second, 4: 40 * time.Second, 50: 2 * time.Minute}
+	for delivered, want := range cases {
+		var wg sync.WaitGroup
+		proc := NewProcessor(context.Background(), &wg, &mockRepo{processErr: errors.New("connection refused")}, &mockBroker{}, 5*time.Second, zap.NewNop(), nil)
+		msg := &redeliveredMsg{mockMsg: mockMsg{data: payload}, delivered: delivered}
+		proc.HandleMessage(1, msg)
+		if !msg.naked || msg.nakDelay != want {
+			t.Errorf("delivery %d: expected NAK after %v, got naked=%v delay=%v", delivered, want, msg.naked, msg.nakDelay)
+		}
+	}
+}
+
+// Audit finding M3: a deposit the database permanently rejects is dead-lettered once instead of
+// being redelivered forever.
+func TestProcessor_PersistenceRejected_MovesToDLQThenAck(t *testing.T) {
+	var order []string
+	mb := &mockBroker{actionOrder: &order}
+	var wg sync.WaitGroup
+	repo := &mockRepo{processErr: fmt.Errorf("%w: check constraint violated", domain.ErrPersistenceRejected)}
+	proc := NewProcessor(context.Background(), &wg, repo, mb, 5*time.Second, zap.NewNop(), nil)
+
+	msg := &mockMsg{data: []byte(`{"event_id":"evt-rejected","user_id":1,"currency":"USDT","amount":"1","created_at":"2026-10-04T10:00:00Z"}`), actionOrder: &order}
+	proc.HandleMessage(1, msg)
+
+	if len(mb.dlqMessages) != 1 || mb.dlqMessages[0].ErrorCode != "PERSISTENCE_REJECTED" {
+		t.Fatalf("expected one PERSISTENCE_REJECTED DLQ message, got %+v", mb.dlqMessages)
+	}
+	if strings.Join(order, ",") != "PUBLISH_DLQ,ACK" || msg.naked {
+		t.Fatalf("expected DLQ publish then ACK without NAK, got %v naked=%v", order, msg.naked)
 	}
 }
