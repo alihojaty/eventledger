@@ -49,6 +49,10 @@ type flusherWorkspace struct {
 	duplicateInBatch []bool
 	seenInBatch      map[string]int
 	insertedSet      map[string]struct{}
+	// conflictInBatch holds batch indexes whose event_id repeats an earlier entry of the same batch
+	// with a different payload; conflictingIDs holds event_ids already stored with another payload.
+	conflictInBatch map[int]struct{}
+	conflictingIDs  map[string]struct{}
 }
 
 func newFlusherWorkspace() *flusherWorkspace {
@@ -62,7 +66,13 @@ func newFlusherWorkspace() *flusherWorkspace {
 		duplicateInBatch: make([]bool, 0, maxBatchSize),
 		seenInBatch:      make(map[string]int, maxBatchSize),
 		insertedSet:      make(map[string]struct{}, maxBatchSize),
+		conflictInBatch:  make(map[int]struct{}),
+		conflictingIDs:   make(map[string]struct{}),
 	}
+}
+
+func samePayload(a, b *domain.DepositEvent) bool {
+	return a.UserID == b.UserID && a.Currency == b.Currency && a.Amount.Equal(b.Amount)
 }
 
 func (w *flusherWorkspace) reset() {
@@ -76,6 +86,8 @@ func (w *flusherWorkspace) reset() {
 	w.duplicateInBatch = w.duplicateInBatch[:0]
 	clear(w.seenInBatch)
 	clear(w.insertedSet)
+	clear(w.conflictInBatch)
+	clear(w.conflictingIDs)
 }
 
 type PostgresRepository struct {
@@ -280,8 +292,11 @@ func (r *PostgresRepository) executeBatch(batch []*batchRequest, ws *flusherWork
 
 	for i, req := range ws.activeBatch {
 		ev := req.event
-		if _, exists := ws.seenInBatch[ev.EventID]; exists {
+		if first, exists := ws.seenInBatch[ev.EventID]; exists {
 			ws.duplicateInBatch = append(ws.duplicateInBatch, true)
+			if !samePayload(ws.activeBatch[first].event, ev) {
+				ws.conflictInBatch[i] = struct{}{}
+			}
 			continue
 		}
 		ws.seenInBatch[ev.EventID] = i
@@ -353,21 +368,87 @@ func (r *PostgresRepository) executeBatch(batch []*batchRequest, ws *flusherWork
 		return
 	}
 
+	_ = rows.Close()
+
+	// Rows that hit ON CONFLICT were stored earlier. Compare their payload with the stored row in a
+	// separate statement (fresh snapshot): a reused event_id with another user/currency/amount is a
+	// conflict that must be quarantined, not acknowledged as a harmless duplicate.
+	if len(ws.insertedSet) < len(ws.uniqueEventIDs) {
+		if err := r.findConflictingEvents(ctx, ws); err != nil {
+			if r.batchObserver != nil {
+				r.batchObserver.RecordIngestBatch(n, time.Since(start), true)
+			}
+			for i, req := range ws.activeBatch {
+				if _, inserted := ws.insertedSet[req.event.EventID]; inserted && !ws.duplicateInBatch[i] {
+					// Committed: the event is durable; a redelivery will be recognized as a duplicate.
+					req.errCh <- nil
+					continue
+				}
+				req.errCh <- fmt.Errorf("failed to verify duplicate deposit payloads: %w", err)
+			}
+			return
+		}
+	}
+
 	if r.batchObserver != nil {
 		r.batchObserver.RecordIngestBatch(n, time.Since(start), false)
 	}
 
 	for i, req := range ws.activeBatch {
 		if ws.duplicateInBatch[i] {
-			req.errCh <- domain.ErrDuplicateEvent
+			if _, conflict := ws.conflictInBatch[i]; conflict {
+				req.errCh <- domain.ErrIdempotencyConflict
+			} else {
+				req.errCh <- domain.ErrDuplicateEvent
+			}
 			continue
 		}
 		if _, inserted := ws.insertedSet[req.event.EventID]; inserted {
 			req.errCh <- nil
+		} else if _, conflict := ws.conflictingIDs[req.event.EventID]; conflict {
+			req.errCh <- domain.ErrIdempotencyConflict
 		} else {
 			req.errCh <- domain.ErrDuplicateEvent
 		}
 	}
+}
+
+// findConflictingEvents records in ws.conflictingIDs every non-inserted event whose stored row has a
+// different user_id, currency or amount than the incoming event.
+func (r *PostgresRepository) findConflictingEvents(ctx context.Context, ws *flusherWorkspace) error {
+	var ids, currencies, amounts []string
+	var userIDs []int64
+	for i, id := range ws.uniqueEventIDs {
+		if _, inserted := ws.insertedSet[id]; inserted {
+			continue
+		}
+		ids = append(ids, id)
+		userIDs = append(userIDs, ws.userIDs[i])
+		currencies = append(currencies, ws.currencies[i])
+		amounts = append(amounts, ws.amounts[i])
+	}
+
+	const conflictQuery = `
+		SELECT d.event_id
+		FROM UNNEST($1::text[], $2::int8[], $3::text[], $4::text[]) AS i(event_id, user_id, currency, amount)
+		JOIN deposits d ON d.event_id = i.event_id
+		WHERE d.user_id <> i.user_id
+		   OR d.currency <> i.currency
+		   OR d.amount <> i.amount::numeric(36, 18)
+	`
+	rows, err := r.db.QueryContext(ctx, conflictQuery, ids, userIDs, currencies, amounts)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+		ws.conflictingIDs[id] = struct{}{}
+	}
+	return rows.Err()
 }
 
 func (r *PostgresRepository) SettlePendingDeposits(ctx context.Context) (int64, error) {

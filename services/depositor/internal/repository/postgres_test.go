@@ -290,3 +290,74 @@ func TestProcessDeposit_UserAndCurrencyIsolation(t *testing.T) {
 		t.Errorf("user 8 BTC expected 0, got %s", u8BTC)
 	}
 }
+
+// Audit finding H3: an event_id reused with a different payload is reported as a conflict (never
+// as a harmless duplicate) both against stored rows and inside one ingestion batch.
+func TestProcessDeposit_ReusedEventIDWithDifferentPayload_IsConflict(t *testing.T) {
+	repo := setupTestRepo(t)
+	ctx := context.Background()
+
+	original := &domain.DepositEvent{
+		EventID:   "evt-conflict-test-001",
+		UserID:    7,
+		Currency:  domain.CurrencyUSDT,
+		Amount:    decimal.RequireFromString("10"),
+		CreatedAt: time.Now().UTC(),
+	}
+	if err := repo.ProcessDeposit(ctx, original); err != nil {
+		t.Fatalf("first deposit: %v", err)
+	}
+
+	sameValue := *original
+	sameValue.Amount = decimal.RequireFromString("10.000")
+	if err := repo.ProcessDeposit(ctx, &sameValue); !errors.Is(err, domain.ErrDuplicateEvent) {
+		t.Fatalf("same payload (normalized amount): expected ErrDuplicateEvent, got %v", err)
+	}
+
+	for name, mutate := range map[string]func(e *domain.DepositEvent){
+		"amount":   func(e *domain.DepositEvent) { e.Amount = decimal.RequireFromString("1000") },
+		"user":     func(e *domain.DepositEvent) { e.UserID = 8 },
+		"currency": func(e *domain.DepositEvent) { e.Currency = domain.CurrencyBTC },
+	} {
+		changed := *original
+		mutate(&changed)
+		if err := repo.ProcessDeposit(ctx, &changed); !errors.Is(err, domain.ErrIdempotencyConflict) {
+			t.Fatalf("different %s: expected ErrIdempotencyConflict, got %v", name, err)
+		}
+	}
+
+	// Same event_id twice inside one batch with different amounts.
+	first := &domain.DepositEvent{EventID: "evt-conflict-batch-001", UserID: 3, Currency: domain.CurrencyIRT,
+		Amount: decimal.RequireFromString("5"), CreatedAt: time.Now().UTC()}
+	second := *first
+	second.Amount = decimal.RequireFromString("6")
+	errs := make(chan error, 2)
+	go func() { errs <- repo.ProcessDeposit(ctx, first) }()
+	go func() { errs <- repo.ProcessDeposit(ctx, &second) }()
+	results := []error{<-errs, <-errs}
+	var inserted, conflicts int
+	for _, err := range results {
+		switch {
+		case err == nil:
+			inserted++
+		case errors.Is(err, domain.ErrIdempotencyConflict):
+			conflicts++
+		default:
+			t.Fatalf("unexpected result %v", err)
+		}
+	}
+	if inserted != 1 || conflicts != 1 {
+		t.Fatalf("expected exactly one insert and one conflict, got %v", results)
+	}
+
+	if _, err := repo.SettlePendingDeposits(ctx); err != nil {
+		t.Fatalf("settle: %v", err)
+	}
+	bal, err := repo.GetBalance(ctx, 7, domain.CurrencyUSDT)
+	if err != nil {
+		t.Fatalf("GetBalance: %v", err)
+	}
+	if !bal.Equal(decimal.RequireFromString("10")) {
+		t.Fatalf("only the original deposit may be credited, balance = %s", bal)
+	}
+}

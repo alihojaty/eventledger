@@ -146,3 +146,35 @@ func TestNATSBroker_PublishDLQ(t *testing.T) {
 		t.Errorf("DLQ message mismatch: got %+v, want %+v", received, dlqPayload)
 	}
 }
+
+func TestIdempotencyStore_ClaimIsDurableAndPayloadAware(t *testing.T) {
+	b := setupTestBroker(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	_ = b.JetStream().DeleteKeyValue(ctx, IdempotencyBucket)
+	store, err := b.EnsureIdempotencyStore(ctx, time.Hour)
+	if err != nil {
+		t.Fatalf("EnsureIdempotencyStore: %v", err)
+	}
+
+	eventID := "idem:" + uuid.NewString()
+	if ok, err := store.Claim(ctx, eventID, "7:USDT:10"); err != nil || !ok {
+		t.Fatalf("first claim: ok=%v err=%v", ok, err)
+	}
+	if ok, err := store.Claim(ctx, eventID, "7:USDT:10"); err != nil || !ok {
+		t.Fatalf("retry with the same payload must be accepted: ok=%v err=%v", ok, err)
+	}
+	if ok, err := store.Claim(ctx, eventID, "7:USDT:99"); err != nil || ok {
+		t.Fatalf("same key with a different payload must be rejected: ok=%v err=%v", ok, err)
+	}
+
+	// A second store handle (another publisher replica) sees the same binding.
+	other, err := b.EnsureIdempotencyStore(ctx, time.Hour)
+	if err != nil {
+		t.Fatalf("second EnsureIdempotencyStore: %v", err)
+	}
+	if ok, err := other.Claim(ctx, eventID, "8:BTC:1"); err != nil || ok {
+		t.Fatalf("binding must be shared across replicas: ok=%v err=%v", ok, err)
+	}
+}

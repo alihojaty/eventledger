@@ -31,6 +31,7 @@ type MetricsRecorder interface {
 	IncDuplicate()
 	IncInvalid()
 	IncDLQ()
+	IncConflict()
 	IncRetried()
 	IncUnackedShutdown()
 	ObserveProcessingDuration(d time.Duration)
@@ -44,6 +45,7 @@ func (noopMetrics) IncProcessed()                           {}
 func (noopMetrics) IncDuplicate()                           {}
 func (noopMetrics) IncInvalid()                             {}
 func (noopMetrics) IncDLQ()                                 {}
+func (noopMetrics) IncConflict()                            {}
 func (noopMetrics) IncRetried()                             {}
 func (noopMetrics) IncUnackedShutdown()                     {}
 func (noopMetrics) ObserveProcessingDuration(time.Duration) {}
@@ -138,6 +140,13 @@ func (p *Processor) HandleMessage(workerID int, msg JetStreamMessage) {
 			return
 		}
 
+		if errors.Is(err, domain.ErrIdempotencyConflict) {
+			p.metrics.IncConflict()
+			p.moveToDLQ(workerID, msg, rawPayload, event.EventID, "IDEMPOTENCY_CONFLICT",
+				"event_id is already recorded with a different user_id, currency or amount; not credited")
+			return
+		}
+
 		if errors.Is(err, domain.ErrDuplicateEvent) {
 			p.metrics.IncDuplicate()
 			p.logger.Warn("Duplicate message detected",
@@ -214,6 +223,18 @@ func (p *Processor) handleInvalidMessage(
 	rawPayload []byte,
 	invalidErr *domain.InvalidMessageError,
 ) {
+	p.metrics.IncInvalid()
+	p.moveToDLQ(workerID, msg, rawPayload, invalidErr.EventID, "VALIDATION_ERROR", invalidErr.Reason)
+}
+
+// moveToDLQ publishes the message to the dead-letter stream and only then acknowledges it. If the
+// DLQ publish fails the message is NAKed so it is retried instead of being lost.
+func (p *Processor) moveToDLQ(
+	workerID int,
+	msg JetStreamMessage,
+	rawPayload []byte,
+	eventID, errorCode, reason string,
+) {
 	sourceStream := broker.StreamDeposits
 	subject := broker.SubjectDepositEvents
 	var streamSeq uint64
@@ -230,24 +251,28 @@ func (p *Processor) handleInvalidMessage(
 		}
 	}
 
-	p.metrics.IncInvalid()
-	p.logger.Warn("Invalid message",
+	logMessage := "Invalid message"
+	if errorCode == "IDEMPOTENCY_CONFLICT" {
+		logMessage = "Idempotency conflict: event_id reused with a different payload"
+	}
+	p.logger.Warn(logMessage,
 		zap.Int("worker_id", workerID),
-		zap.String("event_id", invalidErr.EventID),
+		zap.String("event_id", eventID),
+		zap.String("error_code", errorCode),
 		zap.String("source_stream", sourceStream),
 		zap.String("subject", subject),
 		zap.Uint64("stream_sequence", streamSeq),
-		zap.String("reason", invalidErr.Reason),
+		zap.String("reason", reason),
 	)
 
 	dlqPayload := domain.DLQMessage{
-		EventID:        invalidErr.EventID,
-		ErrorCode:      "VALIDATION_ERROR",
+		EventID:        eventID,
+		ErrorCode:      errorCode,
 		SourceStream:   sourceStream,
 		Subject:        subject,
 		StreamSequence: streamSeq,
 		OriginalEvent:  string(rawPayload),
-		Reason:         invalidErr.Reason,
+		Reason:         reason,
 		Timestamp:      time.Now().UTC(),
 	}
 
@@ -258,7 +283,8 @@ func (p *Processor) handleInvalidMessage(
 		p.metrics.IncRetried()
 		p.logger.Error("Temporary failure",
 			zap.Int("worker_id", workerID),
-			zap.String("reason", "failed to publish invalid message to DLQ"),
+			zap.String("reason", "failed to publish message to DLQ"),
+			zap.String("error_code", errorCode),
 			zap.Error(err),
 		)
 		p.logger.Info("Retry started",
@@ -270,7 +296,7 @@ func (p *Processor) handleInvalidMessage(
 	}
 
 	if err := msg.Ack(); err != nil {
-		p.logger.Error("Failed to ACK invalid message after moving to DLQ",
+		p.logger.Error("Failed to ACK message after moving to DLQ",
 			zap.Int("worker_id", workerID),
 			zap.Error(err),
 		)
@@ -280,9 +306,10 @@ func (p *Processor) handleInvalidMessage(
 	p.metrics.IncDLQ()
 	p.logger.Info("Message moved to DLQ",
 		zap.Int("worker_id", workerID),
-		zap.String("event_id", invalidErr.EventID),
+		zap.String("event_id", eventID),
+		zap.String("error_code", errorCode),
 		zap.String("source_stream", sourceStream),
 		zap.Uint64("stream_sequence", streamSeq),
-		zap.String("reason", invalidErr.Reason),
+		zap.String("reason", reason),
 	)
 }

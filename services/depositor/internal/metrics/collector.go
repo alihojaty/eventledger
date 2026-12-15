@@ -13,6 +13,8 @@ const (
 	ResultDLQ             = "dlq"
 	ResultRetry           = "retry"
 	ResultUnackedShutdown = "unacked_shutdown"
+	// ResultIdempotencyConflict counts event_ids reused with a different payload (quarantined).
+	ResultIdempotencyConflict = "idempotency_conflict"
 
 	SettlementResultSuccess = "success"
 	SettlementResultError   = "error"
@@ -206,6 +208,12 @@ func (c *Collector) IncInvalid() {}
 
 func (c *Collector) IncDLQ() {
 	c.MessagesTotal.WithLabelValues(ResultDLQ).Inc()
+}
+
+// IncConflict counts messages whose event_id was already stored with a different payload; they are
+// quarantined in the DLQ and never credited.
+func (c *Collector) IncConflict() {
+	c.MessagesTotal.WithLabelValues(ResultIdempotencyConflict).Inc()
 }
 
 func (c *Collector) IncRetried() {

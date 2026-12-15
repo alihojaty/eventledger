@@ -50,6 +50,12 @@ func WithPublisherMetrics(m *metrics.PublisherMetrics) ServerOption {
 	}
 }
 
+// IdempotencyClaimer durably binds an event_id to the fingerprint of its first payload
+// (implemented by broker.IdempotencyStore). Claim reports false for a conflicting payload.
+type IdempotencyClaimer interface {
+	Claim(ctx context.Context, eventID, fingerprint string) (bool, error)
+}
+
 type Server struct {
 	depositv1.UnimplementedDepositPublisherServiceServer
 	broker     broker.Broker
@@ -57,6 +63,14 @@ type Server struct {
 	metrics    *metrics.PublisherMetrics
 	logger     *zap.Logger
 	idemShards [pubIdemShards]pubIdemShard
+	// idemStore is the cluster-wide source of truth for Idempotency-Key conflicts; the in-memory
+	// shards above are only a per-replica fast path.
+	idemStore IdempotencyClaimer
+}
+
+// SetIdempotencyStore enables durable, cross-replica Idempotency-Key conflict detection.
+func (s *Server) SetIdempotencyStore(store IdempotencyClaimer) {
+	s.idemStore = store
 }
 
 func NewServer(b broker.Broker, logger *zap.Logger, hm ...*healthmgr.Manager) *Server {
@@ -272,6 +286,31 @@ func (s *Server) PublishDeposit(ctx context.Context, req *depositv1.PublishDepos
 			zap.String("event_id", event.EventID),
 		)
 		return nil, status.Error(codes.AlreadyExists, "event_id was already used with different deposit parameters")
+	}
+
+	if s.idemStore != nil {
+		claimed, err := s.idemStore.Claim(ctx, event.EventID, fingerprint)
+		if err != nil {
+			s.forgetPayloadIfUncommitted(event.EventID)
+			s.logger.Error("Idempotency store unavailable; rejecting deposit (fail closed)",
+				zap.String("request_id", reqID),
+				zap.String("event_id", event.EventID),
+				zap.Error(err),
+			)
+			if errors.Is(err, context.DeadlineExceeded) {
+				return nil, status.Error(codes.DeadlineExceeded, "timed out checking idempotency key")
+			}
+			return nil, status.Error(codes.Unavailable, "idempotency store is currently unavailable")
+		}
+		if !claimed {
+			s.forgetPayloadIfUncommitted(event.EventID)
+			s.metrics.IdempotencyConflicts.Inc()
+			s.logger.Warn("Rejected idempotency key already bound to a different payload (durable store)",
+				zap.String("request_id", reqID),
+				zap.String("event_id", event.EventID),
+			)
+			return nil, status.Error(codes.AlreadyExists, "event_id was already used with different deposit parameters")
+		}
 	}
 
 	payload := marshalValidatedEventFast(event, normAmountStr)

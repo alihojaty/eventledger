@@ -116,6 +116,18 @@ func main() {
 
 	grpcSrv := grpc.NewServer(serverOpts...)
 	pubGRPC := grpcserver.NewServerWithMetrics(natsBroker, log, healthMgr, pubMetrics)
+
+	// Durable, cross-replica Idempotency-Key -> payload binding (NATS KV). Without it a reused key
+	// with a different payload could only be caught by the replica that saw the first request.
+	idemCtx, idemCancel := context.WithTimeout(sigCtx, 15*time.Second)
+	idemStore, err := natsBroker.EnsureIdempotencyStore(idemCtx, cfg.IdempotencyKeyTTL)
+	idemCancel()
+	if err != nil {
+		_ = lis.Close()
+		natsBroker.Close()
+		log.Fatal("Failed to provision the durable idempotency store", zap.Error(err))
+	}
+	pubGRPC.SetIdempotencyStore(idemStore)
 	depositv1.RegisterDepositPublisherServiceServer(grpcSrv, pubGRPC)
 
 	// Register unified HealthManager as the gRPC HealthServer

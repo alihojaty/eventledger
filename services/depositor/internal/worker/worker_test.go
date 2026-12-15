@@ -318,3 +318,32 @@ func assertLogExists(t *testing.T, logs *observer.ObservedLogs, expectedMessage 
 	}
 	t.Errorf("expected log message %q to be recorded, but it was not found", expectedMessage)
 }
+
+// Audit finding H3: a reused event_id with a different payload is quarantined in the DLQ with
+// IDEMPOTENCY_CONFLICT and acknowledged, never silently acked as a harmless duplicate.
+func TestProcessor_IdempotencyConflict_MovesToDLQThenAck(t *testing.T) {
+	var order []string
+	repo := &mockRepo{processErr: domain.ErrIdempotencyConflict}
+	mb := &mockBroker{actionOrder: &order}
+	collector := metrics.NewCollector()
+
+	var wg sync.WaitGroup
+	proc := NewProcessor(context.Background(), &wg, repo, mb, 5*time.Second, zap.NewNop(), collector)
+
+	msg := &mockMsg{data: []byte(`{"event_id":"evt-conflict-1","user_id":3,"currency":"BTC","amount":"999","created_at":"2026-10-04T10:00:00Z"}`), actionOrder: &order}
+	proc.HandleMessage(1, msg)
+	wg.Wait()
+
+	if len(mb.dlqMessages) != 1 || mb.dlqMessages[0].ErrorCode != "IDEMPOTENCY_CONFLICT" || mb.dlqMessages[0].EventID != "evt-conflict-1" {
+		t.Fatalf("expected one IDEMPOTENCY_CONFLICT DLQ message, got %+v", mb.dlqMessages)
+	}
+	if strings.Join(order, ",") != "PUBLISH_DLQ,ACK" {
+		t.Fatalf("expected DLQ publish before ACK, got %v", order)
+	}
+	if got := testutil.ToFloat64(collector.MessagesTotal.WithLabelValues(metrics.ResultIdempotencyConflict)); got != 1 {
+		t.Errorf("expected depositor_messages_total{result=\"idempotency_conflict\"} == 1, got %v", got)
+	}
+	if got := testutil.ToFloat64(collector.MessagesTotal.WithLabelValues(metrics.ResultDuplicate)); got != 0 {
+		t.Errorf("a conflict must not be counted as a duplicate, got %v", got)
+	}
+}

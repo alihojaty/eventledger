@@ -45,7 +45,9 @@ type Config struct {
 	PublisherGRPCPort   int           `env:"PUBLISHER_GRPC_PORT" envDefault:"50051"`
 	PublisherHealthPort int           `env:"PUBLISHER_HEALTH_PORT" envDefault:"8090"`
 	DrainDelay          time.Duration `env:"DRAIN_DELAY" envDefault:"6s"`
-	ForceUnhealthy      bool          `env:"FORCE_UNHEALTHY" envDefault:"false"`
+	// How long an Idempotency-Key stays bound to its first payload in the durable store.
+	IdempotencyKeyTTL time.Duration `env:"IDEMPOTENCY_KEY_TTL" envDefault:"24h"`
+	ForceUnhealthy    bool          `env:"FORCE_UNHEALTHY" envDefault:"false"`
 
 	GatewayPort        int           `env:"GATEWAY_PORT" envDefault:"8081"`
 	PublisherGRPCAddr  string        `env:"PUBLISHER_GRPC_ADDR" envDefault:"localhost:50051"`
@@ -196,6 +198,9 @@ func (c *Config) validate() error {
 	}
 	if (c.GatewayTLSCertFile == "") != (c.GatewayTLSKeyFile == "") {
 		return fmt.Errorf("GATEWAY_TLS_CERT_FILE and GATEWAY_TLS_KEY_FILE must be configured together")
+	}
+	if c.IdempotencyKeyTTL < 10*time.Minute {
+		return fmt.Errorf("IDEMPOTENCY_KEY_TTL must be at least the 10m stream deduplication window, got %v", c.IdempotencyKeyTTL)
 	}
 	if c.RateLimitRPS <= 0 || c.RateLimitBurst <= 0 {
 		return fmt.Errorf("RATE_LIMIT_RPS and RATE_LIMIT_BURST must be greater than 0")
