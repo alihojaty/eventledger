@@ -28,6 +28,12 @@ const (
 // Pre-computed upper bound for NUMERIC(36, 18) to avoid allocating a new big.Int on every request.
 var maxAllowedAmount = decimal.New(1, MaxDecimalPrecision-MaxDecimalScale)
 
+// created_at bounds: events from before this system existed, or further in the future than normal
+// clock skew allows, are malformed (and far-future values are outside what the ledger can store).
+var MinCreatedAt = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+
+const MaxCreatedAtSkew = time.Hour
+
 type DepositEvent struct {
 	EventID   string          `json:"event_id"`
 	UserID    int             `json:"user_id"`
@@ -95,7 +101,13 @@ func ParseAndValidateAmount(rawAmount string) (decimal.Decimal, error) {
 		return decimal.Zero, fmt.Errorf("amount must be strictly greater than zero")
 	}
 	if amt.Exponent() < -MaxDecimalScale {
-		return decimal.Zero, fmt.Errorf("amount precision exceeds maximum %d decimal places", MaxDecimalScale)
+		// Trailing zeros beyond the 18th decimal ("1.0000000000000000000") do not change the value
+		// and are accepted; any significant digit beyond it is rejected (never rounded).
+		truncated := amt.Truncate(MaxDecimalScale)
+		if !truncated.Equal(amt) {
+			return decimal.Zero, fmt.Errorf("amount precision exceeds maximum %d decimal places", MaxDecimalScale)
+		}
+		amt = truncated
 	}
 	if amt.GreaterThanOrEqual(maxAllowedAmount) {
 		return decimal.Zero, fmt.Errorf("amount exceeds maximum allowed limit")
@@ -144,6 +156,10 @@ func NewValidatedDepositEvent(
 	}
 	if createdAt.IsZero() {
 		return nil, NewInvalidMessageError(eventID, "created_at is required", nil)
+	}
+	if createdAt.Before(MinCreatedAt) || createdAt.After(time.Now().Add(MaxCreatedAtSkew)) {
+		return nil, NewInvalidMessageError(eventID,
+			fmt.Sprintf("created_at must be between %s and %s from now", MinCreatedAt.Format(time.RFC3339), MaxCreatedAtSkew), nil)
 	}
 
 	return &DepositEvent{

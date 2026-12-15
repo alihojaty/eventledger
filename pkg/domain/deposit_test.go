@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/shopspring/decimal"
 )
@@ -209,5 +210,41 @@ func TestSentinelDuplicateError(t *testing.T) {
 	wrappedErr := errors.Join(ErrDuplicateEvent)
 	if !errors.Is(wrappedErr, ErrDuplicateEvent) {
 		t.Fatalf("expected errors.Is to detect ErrDuplicateEvent")
+	}
+}
+
+func TestParseAndValidateAmount_TrailingZerosBeyondScale(t *testing.T) {
+	amt, err := ParseAndValidateAmount("1.0000000000000000000000")
+	if err != nil {
+		t.Fatalf("trailing zeros beyond 18 decimals must be accepted: %v", err)
+	}
+	if amt.String() != "1" || amt.Exponent() < -MaxDecimalScale {
+		t.Fatalf("expected value 1 with at most 18 decimals, got %s (exp %d)", amt, amt.Exponent())
+	}
+	if _, err := ParseAndValidateAmount("1.0000000000000000001"); err == nil {
+		t.Fatal("a significant 19th decimal must still be rejected")
+	}
+	if _, err := ParseAndValidateAmount("0.000000000000000001"); err != nil {
+		t.Fatalf("the smallest unit (1e-18) must be accepted: %v", err)
+	}
+}
+
+func TestNewValidatedDepositEvent_CreatedAtBounds(t *testing.T) {
+	cases := map[string]struct {
+		at time.Time
+		ok bool
+	}{
+		"now":             {time.Now(), true},
+		"last year":       {time.Now().AddDate(-1, 0, 0), true},
+		"small skew":      {time.Now().Add(5 * time.Minute), true},
+		"before 2000":     {time.Date(1999, 12, 31, 0, 0, 0, 0, time.UTC), false},
+		"far future":      {time.Now().AddDate(10, 0, 0), false},
+		"beyond max skew": {time.Now().Add(2 * time.Hour), false},
+	}
+	for name, tc := range cases {
+		_, err := NewValidatedDepositEvent("evt-ts", 1, CurrencyUSDT, "1", tc.at)
+		if (err == nil) != tc.ok {
+			t.Errorf("%s: err=%v, want ok=%v", name, err, tc.ok)
+		}
 	}
 }
