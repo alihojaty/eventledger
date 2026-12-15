@@ -15,6 +15,8 @@ volumes:
   postgres_data:
   nats_data:
   prometheus_data:
+  # Logical backups written by postgres-backup (copy them off-host; see docs/security-hardening.md).
+  postgres_backups:
 
 configs:
   # Config objects are immutable; the image tag in each name lets every deploy ship a new version.
@@ -30,6 +32,9 @@ configs:
   postgres_exporter_queries:
     name: deposit_postgres_exporter_queries_${IMAGE_TAG:?IMAGE_TAG is required}
     file: ./prometheus/postgres_exporter_queries.yml
+  postgres_backup_script:
+    name: deposit_postgres_backup_script_${IMAGE_TAG:?IMAGE_TAG is required}
+    file: ./postgres/backup.sh
 
 # All secrets are generated with random values by `make secrets` (see Makefile).
 secrets:
@@ -595,6 +600,58 @@ services:
         delay: 3s
         max_attempts: 0
         window: 60s
+
+  postgres-backup:
+    image: postgres:18-alpine
+    # Periodic pg_dump as the read-only deposit_backup role over verify-full TLS (audit finding H7).
+    user: "70:70"
+    entrypoint: ["/bin/sh", "/usr/local/bin/backup.sh"]
+    networks:
+      - deposit_overlay
+    configs:
+      - source: postgres_backup_script
+        target: /usr/local/bin/backup.sh
+        mode: 0555
+    secrets:
+      - source: deposit_pg_backup_password
+        target: pg_backup_password
+      - source: deposit_tls_ca_crt
+        target: tls_ca_crt
+    volumes:
+      # Mounted on the image's postgres-owned directory so uid 70 can write into the new volume.
+      - postgres_backups:/var/lib/postgresql
+    environment:
+      PGHOST: postgres
+      PGUSER: deposit_backup
+      PGDATABASE: deposits_db
+      PGSSLMODE: verify-full
+      PGSSLROOTCERT: /run/secrets/tls_ca_crt
+      PGPASSWORD_FILE: /run/secrets/pg_backup_password
+      BACKUP_INTERVAL_SECONDS: "21600"
+      BACKUP_RETENTION_DAYS: "7"
+    healthcheck:
+      # Unhealthy (and restarted, which retries the backup) when no good backup in the last 12h.
+      test: ["CMD-SHELL", "test $$(( $$(date +%s) - $$(cat /var/lib/postgresql/backups/LAST_SUCCESS 2>/dev/null || echo 0) )) -lt 43200"]
+      interval: 5m
+      timeout: 10s
+      retries: 1
+      start_period: 15m
+    deploy:
+      replicas: 1
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+        reservations:
+          memory: 32M
+      placement:
+        constraints:
+          - node.labels.stateful == true
+      restart_policy:
+        condition: any
+        delay: 30s
+        max_attempts: 0
+        window: 120s
 
   prometheus:
     image: prom/prometheus:v2.55.1

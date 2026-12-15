@@ -26,6 +26,15 @@ const (
 
 	DeduplicationWindow = 10 * time.Minute
 	DefaultAckWait      = 15 * time.Second
+
+	// Stream limits. Without them the streams grow until the NATS disk is full. DiscardNew makes a
+	// full stream reject new publishes (the gateway answers 503) instead of silently deleting the
+	// oldest, possibly still unconsumed, deposits. MaxAge must stay far above any expected consumer
+	// outage; consumer lag is alerted on long before it.
+	DepositsMaxAge   = 7 * 24 * time.Hour
+	DepositsMaxBytes = int64(20 << 30) // 20 GiB
+	DLQMaxAge        = 30 * 24 * time.Hour
+	DLQMaxBytes      = int64(2 << 30) // 2 GiB
 )
 
 type Broker interface {
@@ -193,6 +202,9 @@ func (b *NATSBroker) setupStreams(ctx context.Context) error {
 		Subjects:   []string{SubjectDepositEvents},
 		Storage:    jetstream.FileStorage,
 		Duplicates: DeduplicationWindow,
+		MaxAge:     DepositsMaxAge,
+		MaxBytes:   DepositsMaxBytes,
+		Discard:    jetstream.DiscardNew,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to create or update %s stream: %w", StreamDeposits, err)
@@ -203,6 +215,9 @@ func (b *NATSBroker) setupStreams(ctx context.Context) error {
 		Subjects:   []string{SubjectDepositsDLQ},
 		Storage:    jetstream.FileStorage,
 		Duplicates: DeduplicationWindow,
+		MaxAge:     DLQMaxAge,
+		MaxBytes:   DLQMaxBytes,
+		Discard:    jetstream.DiscardNew,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to create or update %s stream: %w", StreamDepositsDLQ, err)

@@ -29,7 +29,7 @@ LDFLAGS := -s -w \
 	-X github.com/alihojaty/reliable-deposit-processor/pkg/metricsx.Revision=$(IMAGE_TAG) \
 	-X github.com/alihojaty/reliable-deposit-processor/pkg/metricsx.Version=$(SERVICE_VERSION)
 
-.PHONY: all build test lint tidy up down scale proto loadgen registry images deploy db-roles undeploy secrets certs rotate-secrets publisher-stats build-loadgen chaos-500k chaos-5m metrics-check
+.PHONY: all build test lint tidy up down scale proto loadgen registry images deploy db-roles backup-now undeploy secrets certs rotate-secrets publisher-stats build-loadgen chaos-500k chaos-5m metrics-check
 
 all: lint test build
 
@@ -146,6 +146,12 @@ db-roles:
 	done; \
 	if [ -z "$$cid" ]; then echo "ERROR: no healthy Postgres task for stack '$(STACK_NAME)'"; exit 1; fi; \
 	docker exec "$$cid" sh /docker-entrypoint-initdb.d/10-init-roles.sh
+
+# Takes an immediate logical backup inside the running postgres-backup task.
+backup-now:
+	@cid="$$(docker ps -qf "name=$(STACK_NAME)_postgres-backup" | head -n 1)"; \
+	if [ -z "$$cid" ]; then echo "ERROR: no running postgres-backup task for stack '$(STACK_NAME)'"; exit 1; fi; \
+	docker exec -e BACKUP_ONCE=true "$$cid" sh /usr/local/bin/backup.sh
 
 undeploy:
 	docker stack rm $(STACK_NAME)
