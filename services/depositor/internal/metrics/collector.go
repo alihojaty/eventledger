@@ -50,6 +50,8 @@ type Collector struct {
 	SettlementLastSuccessUnixTime prometheus.Gauge
 	WorkersActive                 prometheus.Gauge
 	NATSConnected                 prometheus.Gauge
+	ReconciliationRunsTotal       *prometheus.CounterVec
+	ReconciliationDuration        prometheus.Histogram
 }
 
 type Snapshot struct {
@@ -167,6 +169,22 @@ func NewCollector(reg ...prometheus.Registerer) *Collector {
 				Help:      "Whether this depositor replica is currently connected to NATS (1 = connected, 0 = disconnected).",
 			},
 		),
+		ReconciliationRunsTotal: prometheus.NewCounterVec(
+			prometheus.CounterOpts{
+				Namespace: "depositor",
+				Name:      "reconciliation_runs_total",
+				Help:      "Ledger reconciliation attempts (balances vs. settled deposits) by result: ok, discrepancy, skipped (another replica ran it), error.",
+			},
+			[]string{"result"},
+		),
+		ReconciliationDuration: prometheus.NewHistogram(
+			prometheus.HistogramOpts{
+				Namespace: "depositor",
+				Name:      "reconciliation_duration_seconds",
+				Help:      "Duration of ledger reconciliation attempts.",
+				Buckets:   SettlementDurationBuckets,
+			},
+		),
 	}
 
 	r.MustRegister(
@@ -182,9 +200,14 @@ func NewCollector(reg ...prometheus.Registerer) *Collector {
 		c.SettlementLastSuccessUnixTime,
 		c.WorkersActive,
 		c.NATSConnected,
+		c.ReconciliationRunsTotal,
+		c.ReconciliationDuration,
 	)
 
-	for _, res := range []string{ResultProcessed, ResultDuplicate, ResultDLQ, ResultRetry, ResultUnackedShutdown} {
+	for _, res := range []string{"ok", "discrepancy", "skipped", "error"} {
+		c.ReconciliationRunsTotal.WithLabelValues(res).Add(0)
+	}
+	for _, res := range []string{ResultProcessed, ResultDuplicate, ResultDLQ, ResultRetry, ResultUnackedShutdown, ResultIdempotencyConflict} {
 		c.MessagesTotal.WithLabelValues(res).Add(0)
 	}
 	for _, res := range []string{SettlementResultSuccess, SettlementResultError} {
@@ -260,6 +283,12 @@ func (c *Collector) RecordSettlementRun(settledCount int64, duration time.Durati
 		c.SettledDepositsTotal.Add(float64(settledCount))
 	}
 	c.SettlementLastSuccessUnixTime.SetToCurrentTime()
+}
+
+// RecordReconciliationRun records one ledger reconciliation attempt.
+func (c *Collector) RecordReconciliationRun(result string, duration time.Duration) {
+	c.ReconciliationRunsTotal.WithLabelValues(result).Inc()
+	c.ReconciliationDuration.Observe(duration.Seconds())
 }
 
 func (c *Collector) CountByResult(result string) uint64 {

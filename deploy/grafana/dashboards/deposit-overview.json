@@ -86,7 +86,7 @@
             "type": "prometheus",
             "uid": "prometheus_ds"
           },
-          "expr": "pg_deposits_ledger_discrepancy_count or vector(0)",
+          "expr": "pg_ledger_reconciliation_discrepancy_count or vector(0)",
           "refId": "A",
           "instant": true
         }

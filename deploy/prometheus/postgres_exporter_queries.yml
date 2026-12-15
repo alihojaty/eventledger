@@ -2,25 +2,49 @@ pg_deposits:
   query: |
     SELECT
       (SELECT COUNT(*)::BIGINT FROM deposits WHERE is_settled = FALSE) AS unsettled_pending_count,
-      COALESCE((SELECT SUM(settled_count)::BIGINT FROM ledger_settled_summary), 0) AS settled_total_count,
-      (
-        WITH expected AS (
-          SELECT user_id, currency, settled_amount AS exp
-          FROM ledger_settled_summary
-          WHERE settled_amount > 0
-        )
-        SELECT COUNT(*)::BIGINT
-        FROM expected e
-        FULL OUTER JOIN balances b ON b.user_id = e.user_id AND b.currency = e.currency
-        WHERE COALESCE(e.exp, 0) IS DISTINCT FROM COALESCE(b.balance, 0)
-      ) AS ledger_discrepancy_count;
+      COALESCE((SELECT EXTRACT(EPOCH FROM now() - MIN(processed_at)) FROM deposits WHERE is_settled = FALSE), 0) AS oldest_unsettled_age_seconds,
+      COALESCE((SELECT SUM(settled_count)::BIGINT FROM ledger_settled_summary), 0) AS settled_total_count;
   metrics:
     - unsettled_pending_count:
         usage: "GAUGE"
         description: "Current number of ingested deposits waiting for periodic PL/pgSQL batch settlement (is_settled = FALSE)."
+    - oldest_unsettled_age_seconds:
+        usage: "GAUGE"
+        description: "Age of the oldest ingested but not yet settled deposit; grows without bound when settlement is stalled."
     - settled_total_count:
         usage: "GAUGE"
         description: "Total number of settled deposits recorded in ledger_settled_summary."
-    - ledger_discrepancy_count:
+
+# Latest independent reconciliation (balances vs. SUM of settled deposits), written by the
+# depositor's reconciliation worker. No series is exported until the first run exists.
+pg_ledger_reconciliation:
+  query: |
+    SELECT
+      discrepancy_count,
+      summary_drift_count,
+      wallets_checked,
+      settled_deposits,
+      duration_ms,
+      EXTRACT(EPOCH FROM checked_at) AS last_run_timestamp_seconds
+    FROM ledger_reconciliation_runs
+    ORDER BY id DESC
+    LIMIT 1;
+  metrics:
+    - discrepancy_count:
         usage: "GAUGE"
-        description: "Number of user/currency wallets where settled deposit sum differs from balances table (must be 0)."
+        description: "Wallets whose balance differs from the sum of their settled deposits in the latest reconciliation (must be 0)."
+    - summary_drift_count:
+        usage: "GAUGE"
+        description: "Wallets whose ledger_settled_summary differs from their settled deposits in the latest reconciliation (must be 0)."
+    - wallets_checked:
+        usage: "GAUGE"
+        description: "Number of (user_id, currency) wallets compared by the latest reconciliation."
+    - settled_deposits:
+        usage: "GAUGE"
+        description: "Number of settled deposits covered by the latest reconciliation."
+    - duration_ms:
+        usage: "GAUGE"
+        description: "Duration of the latest reconciliation in milliseconds."
+    - last_run_timestamp_seconds:
+        usage: "GAUGE"
+        description: "Unix time of the latest reconciliation run."

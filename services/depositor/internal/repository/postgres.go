@@ -615,15 +615,50 @@ func (r *PostgresRepository) GetRecentProcessedDeposits(ctx context.Context, lim
 	return items, rows.Err()
 }
 
+// ReconciliationRun is one row of ledger_reconciliation_runs.
+type ReconciliationRun struct {
+	ID                int64
+	CheckedAt         time.Time
+	WalletsChecked    int
+	SettledDeposits   int64
+	DiscrepancyCount  int
+	SummaryDriftCount int
+	Duration          time.Duration
+}
+
+// RunReconciliation recomputes every wallet from settled deposits and stores the result. ran is false
+// when another replica holds the reconciliation lock or a run newer than minInterval exists.
+func (r *PostgresRepository) RunReconciliation(ctx context.Context, minInterval time.Duration) (run ReconciliationRun, ran bool, err error) {
+	const query = `
+		SELECT id, checked_at, wallets_checked, settled_deposits, discrepancy_count, summary_drift_count, duration_ms
+		FROM run_ledger_reconciliation(make_interval(secs => $1), 1000)
+	`
+	var durationMs int64
+	err = r.db.QueryRowContext(ctx, query, minInterval.Seconds()).Scan(
+		&run.ID, &run.CheckedAt, &run.WalletsChecked, &run.SettledDeposits,
+		&run.DiscrepancyCount, &run.SummaryDriftCount, &durationMs,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ReconciliationRun{}, false, nil
+	}
+	if err != nil {
+		return ReconciliationRun{}, false, fmt.Errorf("failed to run ledger reconciliation: %w", err)
+	}
+	run.Duration = time.Duration(durationMs) * time.Millisecond
+	return run, true, nil
+}
+
+// ReconcileLedger compares balances with the source of truth, SUM(amount) of settled deposits.
 func (r *PostgresRepository) ReconcileLedger(ctx context.Context) ([]domain.LedgerDiscrepancy, error) {
 	const query = `
 		WITH expected AS (
 			SELECT
 				user_id,
 				currency,
-				settled_amount AS expected_amount
-			FROM ledger_settled_summary
-			WHERE settled_amount > 0
+				SUM(amount) AS expected_amount
+			FROM deposits
+			WHERE is_settled
+			GROUP BY user_id, currency
 		)
 		SELECT
 			COALESCE(e.user_id, b.user_id) AS user_id,

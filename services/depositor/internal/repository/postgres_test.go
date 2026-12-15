@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -359,5 +360,61 @@ func TestProcessDeposit_ReusedEventIDWithDifferentPayload_IsConflict(t *testing.
 	}
 	if !bal.Equal(decimal.RequireFromString("10")) {
 		t.Fatalf("only the original deposit may be credited, balance = %s", bal)
+	}
+}
+
+// Audit finding H4: the reconciliation recomputes balances from settled deposits. Tampering that
+// keeps balances and ledger_settled_summary consistent with each other (invisible to the old
+// balances-vs-summary check) must still be detected.
+func TestRunReconciliation_DetectsTamperingTheSummaryCheckMissed(t *testing.T) {
+	repo := setupTestRepo(t)
+	ctx := context.Background()
+
+	for i, amount := range []string{"100", "50.5"} {
+		ev := &domain.DepositEvent{EventID: fmt.Sprintf("evt-recon-%d", i), UserID: 4, Currency: domain.CurrencyUSDT,
+			Amount: decimal.RequireFromString(amount), CreatedAt: time.Now().UTC()}
+		if err := repo.ProcessDeposit(ctx, ev); err != nil {
+			t.Fatalf("deposit: %v", err)
+		}
+	}
+	if _, err := repo.SettlePendingDeposits(ctx); err != nil {
+		t.Fatalf("settle: %v", err)
+	}
+
+	run, ran, err := repo.RunReconciliation(ctx, 0)
+	if err != nil || !ran {
+		t.Fatalf("clean reconciliation: ran=%v err=%v", ran, err)
+	}
+	if run.DiscrepancyCount != 0 || run.SummaryDriftCount != 0 || run.SettledDeposits < 2 {
+		t.Fatalf("clean ledger must reconcile, got %+v", run)
+	}
+
+	if _, _, err := repo.RunReconciliation(ctx, time.Hour); err != nil {
+		t.Fatalf("throttled reconciliation: %v", err)
+	} else if _, ran, _ := repo.RunReconciliation(ctx, time.Hour); ran {
+		t.Fatal("a second run inside the minimum interval must be skipped")
+	}
+
+	// Credit the wallet twice "consistently": balances and summary agree with each other.
+	if _, err := repo.DB().ExecContext(ctx, `
+		UPDATE balances SET balance = balance + 150.5 WHERE user_id = 4 AND currency = 'USDT';
+		UPDATE ledger_settled_summary SET settled_amount = settled_amount + 150.5 WHERE user_id = 4 AND currency = 'USDT';`); err != nil {
+		t.Fatalf("tamper: %v", err)
+	}
+
+	run, ran, err = repo.RunReconciliation(ctx, 0)
+	if err != nil || !ran {
+		t.Fatalf("reconciliation after tampering: ran=%v err=%v", ran, err)
+	}
+	if run.DiscrepancyCount != 1 || run.SummaryDriftCount != 1 {
+		t.Fatalf("expected the double credit to be detected (1 discrepancy, 1 summary drift), got %+v", run)
+	}
+
+	var details string
+	if err := repo.DB().QueryRowContext(ctx, `SELECT discrepancies::text FROM ledger_reconciliation_runs WHERE id = $1`, run.ID).Scan(&details); err != nil {
+		t.Fatalf("read details: %v", err)
+	}
+	if !strings.Contains(details, `"difference": "150.500000000000000000"`) {
+		t.Fatalf("expected the stored discrepancy to show a difference of 150.5, got %s", details)
 	}
 }

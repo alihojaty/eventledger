@@ -37,8 +37,10 @@ type Config struct {
 	WorkerCount        int           `env:"WORKER_COUNT" envDefault:"3"`
 	RetryInterval      time.Duration `env:"RETRY_INTERVAL" envDefault:"5s"`
 	SettlementInterval time.Duration `env:"SETTLEMENT_INTERVAL" envDefault:"5s"`
-	ShutdownTimeout    time.Duration `env:"SHUTDOWN_TIMEOUT" envDefault:"10s"`
-	MetricsPort        int           `env:"METRICS_PORT" envDefault:"9090"`
+	// How often balances are recomputed from settled deposits (one run cluster-wide per interval).
+	ReconciliationInterval time.Duration `env:"RECONCILIATION_INTERVAL" envDefault:"1m"`
+	ShutdownTimeout        time.Duration `env:"SHUTDOWN_TIMEOUT" envDefault:"10s"`
+	MetricsPort            int           `env:"METRICS_PORT" envDefault:"9090"`
 
 	PublishInterval     time.Duration `env:"PUBLISH_INTERVAL" envDefault:"1s"`
 	PublishEnabled      bool          `env:"PUBLISH_ENABLED" envDefault:"false"`
@@ -183,6 +185,9 @@ func (c *Config) validate() error {
 	}
 	if c.SettlementInterval <= 0 {
 		c.SettlementInterval = 5 * time.Second
+	}
+	if c.ReconciliationInterval < 10*time.Second {
+		return fmt.Errorf("RECONCILIATION_INTERVAL must be at least 10s, got %v", c.ReconciliationInterval)
 	}
 	if c.ShutdownTimeout <= 0 {
 		return fmt.Errorf("SHUTDOWN_TIMEOUT must be greater than 0, got %v", c.ShutdownTimeout)

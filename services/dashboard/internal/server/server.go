@@ -72,16 +72,27 @@ type PublisherTelemetry struct {
 	UptimeSeconds     float64 `json:"uptime_seconds"`
 }
 
+// Reconciliation status values reported to the UI.
+const (
+	ReconciliationOK          = "ok"
+	ReconciliationDiscrepancy = "discrepancy"
+	ReconciliationStale       = "stale"   // latest run is older than maxReconciliationAge
+	ReconciliationPending     = "pending" // no reconciliation run exists yet
+	maxReconciliationAge      = 10 * time.Minute
+)
+
 type LedgerReconciliationReport struct {
-	IsBalanced       bool                    `json:"is_balanced"`
-	DiscrepancyCount int                     `json:"discrepancy_count"`
-	SettledCount     int64                   `json:"settled_count"`
-	PendingCount     int64                   `json:"pending_count"`
-	TotalLedgerUSDT  string                  `json:"total_ledger_usdt"`
-	TotalLedgerBTC   string                  `json:"total_ledger_btc"`
-	TotalLedgerIRT   string                  `json:"total_ledger_irt"`
-	CheckedAt        string                  `json:"checked_at"`
-	Discrepancies    []LedgerDiscrepancyItem `json:"discrepancies"`
+	IsBalanced        bool                    `json:"is_balanced"`
+	Status            string                  `json:"status"`
+	SummaryDriftCount int                     `json:"summary_drift_count"`
+	DiscrepancyCount  int                     `json:"discrepancy_count"`
+	SettledCount      int64                   `json:"settled_count"`
+	PendingCount      int64                   `json:"pending_count"`
+	TotalLedgerUSDT   string                  `json:"total_ledger_usdt"`
+	TotalLedgerBTC    string                  `json:"total_ledger_btc"`
+	TotalLedgerIRT    string                  `json:"total_ledger_irt"`
+	CheckedAt         string                  `json:"checked_at"`
+	Discrepancies     []LedgerDiscrepancyItem `json:"discrepancies"`
 }
 
 type LedgerDiscrepancyItem struct {
@@ -1276,88 +1287,64 @@ func (s *DashboardServer) runLedgerReconciliationSinglePass(ctx context.Context)
 				COALESCE(SUM(CASE WHEN currency = 'BTC'  THEN settled_amount END), 0)::TEXT AS total_btc,
 				COALESCE(SUM(CASE WHEN currency = 'IRT'  THEN settled_amount END), 0)::TEXT AS total_irt
 			FROM all_deposits
-		),
-		expected AS (
-			SELECT
-				user_id,
-				currency,
-				settled_amount AS expected_amount
-			FROM all_deposits
-			WHERE settled_amount > 0
-		),
-		discrepancies AS (
-			SELECT
-				COALESCE(e.user_id, b.user_id) AS user_id,
-				COALESCE(e.currency, b.currency) AS currency,
-				COALESCE(e.expected_amount, 0)::TEXT AS expected_balance,
-				COALESCE(b.balance, 0)::TEXT AS actual_balance,
-				(COALESCE(b.balance, 0) - COALESCE(e.expected_amount, 0))::TEXT AS difference
-			FROM expected e
-			FULL OUTER JOIN balances b
-				ON b.user_id = e.user_id AND b.currency = e.currency
-			WHERE COALESCE(e.expected_amount, 0) IS DISTINCT FROM COALESCE(b.balance, 0)
-			ORDER BY user_id ASC, currency ASC
 		)
-		SELECT
-			s.total_count,
-			s.settled_count,
-			s.pending_count,
-			s.total_usdt,
-			s.total_btc,
-			s.total_irt,
-			d.user_id,
-			d.currency,
-			d.expected_balance,
-			d.actual_balance,
-			d.difference
-		FROM summary s
-		LEFT JOIN discrepancies d ON TRUE
+		SELECT total_count, settled_count, pending_count, total_usdt, total_btc, total_irt
+		FROM summary
 	`
-
-	rows, err := s.db.QueryContext(ctx, unifiedReconQuery)
-	if err != nil {
+	if err := s.db.QueryRowContext(ctx, unifiedReconQuery).Scan(
+		&totalCount,
+		&report.SettledCount,
+		&report.PendingCount,
+		&report.TotalLedgerUSDT,
+		&report.TotalLedgerBTC,
+		&report.TotalLedgerIRT,
+	); err != nil {
 		return 0, report, err
 	}
-	defer func() { _ = rows.Close() }()
 
-	for rows.Next() {
-		var (
-			uid    sql.NullInt64
-			curr   sql.NullString
-			expBal sql.NullString
-			actBal sql.NullString
-			diff   sql.NullString
-		)
-		if err := rows.Scan(
-			&totalCount,
-			&report.SettledCount,
-			&report.PendingCount,
-			&report.TotalLedgerUSDT,
-			&report.TotalLedgerBTC,
-			&report.TotalLedgerIRT,
-			&uid,
-			&curr,
-			&expBal,
-			&actBal,
-			&diff,
-		); err == nil {
-			if uid.Valid && curr.Valid {
-				report.Discrepancies = append(report.Discrepancies, LedgerDiscrepancyItem{
-					UserID:          int(uid.Int64),
-					Currency:        curr.String,
-					ExpectedBalance: expBal.String,
-					ActualBalance:   actBal.String,
-					Difference:      diff.String,
-				})
-			}
+	// Balances are never compared with ledger_settled_summary here: both are written by the same
+	// settlement statement, so such a check cannot fail. The verdict comes from the depositor's
+	// independent reconciliation against SUM(deposits.amount) of settled deposits.
+	const latestRunQuery = `
+		SELECT checked_at, discrepancy_count, summary_drift_count, discrepancies::TEXT
+		FROM ledger_reconciliation_runs
+		ORDER BY id DESC
+		LIMIT 1
+	`
+	var (
+		checkedAt    time.Time
+		driftCount   int
+		detailsJSON  string
+		discrepCount int
+	)
+	err := s.db.QueryRowContext(ctx, latestRunQuery).Scan(&checkedAt, &discrepCount, &driftCount, &detailsJSON)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		report.Status = ReconciliationPending
+		report.CheckedAt = "—"
+		return totalCount, report, nil
+	case err != nil:
+		return 0, report, err
+	}
+
+	report.CheckedAt = checkedAt.Local().Format("15:04:05")
+	report.DiscrepancyCount = discrepCount
+	report.SummaryDriftCount = driftCount
+	if detailsJSON != "" {
+		if err := json.Unmarshal([]byte(detailsJSON), &report.Discrepancies); err != nil {
+			return 0, report, fmt.Errorf("decoding reconciliation details: %w", err)
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return 0, report, err
-	}
 
-	report.DiscrepancyCount = len(report.Discrepancies)
-	report.IsBalanced = report.DiscrepancyCount == 0
+	switch {
+	case discrepCount > 0 || driftCount > 0:
+		report.Status = ReconciliationDiscrepancy
+	case time.Since(checkedAt) > maxReconciliationAge:
+		report.Status = ReconciliationStale
+	default:
+		report.Status = ReconciliationOK
+	}
+	report.IsBalanced = report.Status == ReconciliationOK
 	return totalCount, report, nil
 }
 
@@ -2897,6 +2884,14 @@ async function refresh() {
             badge.innerText = 'Verified OK';
             statusBox.className = 'px-4 py-2 rounded-2xl text-xs font-bold bg-emerald-50 border border-emerald-200 text-emerald-700 shadow-sm';
             statusBox.innerText = 'انطباق ۱۰۰٪ تراکنش‌های تسویه‌شده و کیف‌پول‌ها (در صف تسویه: ' + (d.db_pending_deposits || 0).toLocaleString() + ' | بررسی: ' + d.reconciliation.checked_at + ')';
+            discContainer.classList.add('hidden');
+        } else if (d.reconciliation.status === 'pending' || d.reconciliation.status === 'stale') {
+            badge.className = 'text-base font-extrabold text-amber-600 mt-1';
+            badge.innerText = d.reconciliation.status === 'pending' ? 'Not checked yet' : 'Check is stale';
+            statusBox.className = 'px-4 py-2 rounded-2xl text-xs font-bold bg-amber-50 border border-amber-200 text-amber-700 shadow-sm';
+            statusBox.innerText = d.reconciliation.status === 'pending'
+                ? 'هنوز تطبیق مستقل دفتر کل اجرا نشده است'
+                : 'آخرین تطبیق مستقل دفتر کل قدیمی است (بررسی: ' + d.reconciliation.checked_at + ')';
             discContainer.classList.add('hidden');
         } else {
             badge.className = 'text-base font-extrabold text-rose-600 mt-1 animate-pulse';

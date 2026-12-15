@@ -129,6 +129,10 @@ func main() {
 	settlementWorker := worker.NewSettlementWorker(repo, cfg.SettlementInterval, log, metricsCollector)
 	settlementWorker.Start(workCtx)
 
+	// Independent check of balances against settled deposits (results in ledger_reconciliation_runs).
+	reconciliationWorker := worker.NewReconciliationWorker(repo, cfg.ReconciliationInterval, log, metricsCollector)
+	reconciliationWorker.Start(workCtx)
+
 	natsBroker.OnReconnect(func(reconnCtx context.Context) {
 		newConsumer, err := natsBroker.CreateOrUpdateDepositConsumer(reconnCtx, maxAckPending)
 		if err != nil {
@@ -174,6 +178,8 @@ func main() {
 		<-waitDone
 		log.Info("Workers stopped")
 	}
+
+	reconciliationWorker.Stop()
 
 	flushCtx, flushCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	settlementWorker.StopAndFlush(flushCtx)

@@ -268,6 +268,8 @@ services:
       WORKER_COUNT: "32"
       RETRY_INTERVAL: 5s
       SETTLEMENT_INTERVAL: 5s
+      # Independent check of balances against settled deposits (ledger_reconciliation_runs).
+      RECONCILIATION_INTERVAL: 1m
       SHUTDOWN_TIMEOUT: 15s
       METRICS_PORT: "9090"
       LOG_LEVEL: warn
