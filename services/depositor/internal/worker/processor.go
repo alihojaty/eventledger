@@ -27,10 +27,8 @@ type JetStreamMetadataProvider interface {
 }
 
 type MetricsRecorder interface {
-	IncReceived()
 	IncProcessed()
 	IncDuplicate()
-	IncInvalid()
 	IncDLQ()
 	IncConflict()
 	IncRetried()
@@ -41,10 +39,8 @@ type MetricsRecorder interface {
 
 type noopMetrics struct{}
 
-func (noopMetrics) IncReceived()                            {}
 func (noopMetrics) IncProcessed()                           {}
 func (noopMetrics) IncDuplicate()                           {}
-func (noopMetrics) IncInvalid()                             {}
 func (noopMetrics) IncDLQ()                                 {}
 func (noopMetrics) IncConflict()                            {}
 func (noopMetrics) IncRetried()                             {}
@@ -137,7 +133,6 @@ func (p *Processor) HandleMessage(workerID int, msg JetStreamMessage) {
 	}()
 
 	rawPayload := msg.Data()
-	p.metrics.IncReceived()
 
 	// Per-message success logs are Debug: at load-test rates Info would emit tens of thousands of
 	// lines per second. Amounts and user IDs are never logged; event_id is enough for tracing.
@@ -277,7 +272,6 @@ func (p *Processor) handleInvalidMessage(
 	rawPayload []byte,
 	invalidErr *domain.InvalidMessageError,
 ) {
-	p.metrics.IncInvalid()
 	p.moveToDLQ(workerID, msg, rawPayload, invalidErr.EventID, "VALIDATION_ERROR", invalidErr.Reason)
 }
 

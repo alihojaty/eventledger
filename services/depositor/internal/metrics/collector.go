@@ -1,8 +1,10 @@
 package metrics
 
 import (
+	"errors"
 	"time"
 
+	"github.com/alihojaty/reliable-deposit-processor/pkg/domain"
 	"github.com/alihojaty/reliable-deposit-processor/pkg/metricsx"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -18,6 +20,7 @@ const (
 
 	SettlementResultSuccess = "success"
 	SettlementResultError   = "error"
+	SettlementResultSkipped = "skipped"
 )
 
 var (
@@ -57,12 +60,9 @@ type Collector struct {
 type Snapshot struct {
 	MessagesReceived  uint64 `json:"messages_received"`
 	MessagesProcessed uint64 `json:"messages_processed"`
-	SessionProcessed  uint64 `json:"session_processed"`
 	MessagesDuplicate uint64 `json:"messages_duplicate"`
-	MessagesInvalid   uint64 `json:"messages_invalid"`
 	MessagesDLQ       uint64 `json:"messages_dlq"`
 	MessagesRetried   uint64 `json:"messages_retried"`
-	RestoredFromDB    uint64 `json:"restored_from_db"`
 }
 
 func NewCollector(reg ...prometheus.Registerer) *Collector {
@@ -210,14 +210,12 @@ func NewCollector(reg ...prometheus.Registerer) *Collector {
 	for _, res := range []string{ResultProcessed, ResultDuplicate, ResultDLQ, ResultRetry, ResultUnackedShutdown, ResultIdempotencyConflict} {
 		c.MessagesTotal.WithLabelValues(res).Add(0)
 	}
-	for _, res := range []string{SettlementResultSuccess, SettlementResultError} {
+	for _, res := range []string{SettlementResultSuccess, SettlementResultError, SettlementResultSkipped} {
 		c.SettlementRunsTotal.WithLabelValues(res).Add(0)
 	}
 
 	return c
 }
-
-func (c *Collector) IncReceived() {}
 
 func (c *Collector) IncProcessed() {
 	c.MessagesTotal.WithLabelValues(ResultProcessed).Inc()
@@ -226,8 +224,6 @@ func (c *Collector) IncProcessed() {
 func (c *Collector) IncDuplicate() {
 	c.MessagesTotal.WithLabelValues(ResultDuplicate).Inc()
 }
-
-func (c *Collector) IncInvalid() {}
 
 func (c *Collector) IncDLQ() {
 	c.MessagesTotal.WithLabelValues(ResultDLQ).Inc()
@@ -272,17 +268,23 @@ func (c *Collector) RecordIngestBatch(size int, duration time.Duration, failed b
 	}
 }
 
+// RecordSettlementRun records one settlement attempt. Deposits settled before a failure are still
+// counted. A run skipped because another replica held the lock is "skipped": it must not refresh
+// settlement_last_success_timestamp_seconds, or a stalled lock holder would look healthy.
 func (c *Collector) RecordSettlementRun(settledCount int64, duration time.Duration, err error) {
 	c.SettlementDuration.Observe(duration.Seconds())
-	if err != nil {
-		c.SettlementRunsTotal.WithLabelValues(SettlementResultError).Inc()
-		return
-	}
-	c.SettlementRunsTotal.WithLabelValues(SettlementResultSuccess).Inc()
 	if settledCount > 0 {
 		c.SettledDepositsTotal.Add(float64(settledCount))
 	}
-	c.SettlementLastSuccessUnixTime.SetToCurrentTime()
+	switch {
+	case errors.Is(err, domain.ErrSettlementInProgress):
+		c.SettlementRunsTotal.WithLabelValues(SettlementResultSkipped).Inc()
+	case err != nil:
+		c.SettlementRunsTotal.WithLabelValues(SettlementResultError).Inc()
+	default:
+		c.SettlementRunsTotal.WithLabelValues(SettlementResultSuccess).Inc()
+		c.SettlementLastSuccessUnixTime.SetToCurrentTime()
+	}
 }
 
 // RecordReconciliationRun records one ledger reconciliation attempt.
@@ -313,11 +315,8 @@ func (c *Collector) GetSnapshot() Snapshot {
 	return Snapshot{
 		MessagesReceived:  proc + dup + dlq + unacked,
 		MessagesProcessed: proc,
-		SessionProcessed:  proc,
 		MessagesDuplicate: dup,
-		MessagesInvalid:   dlq,
 		MessagesDLQ:       dlq,
 		MessagesRetried:   retried,
-		RestoredFromDB:    0,
 	}
 }

@@ -15,6 +15,10 @@ var ErrIdempotencyConflict = errors.New("event_id already recorded with a differ
 // constraint error that retrying cannot fix). It must be dead-lettered, not retried forever.
 var ErrPersistenceRejected = errors.New("deposit permanently rejected by the database")
 
+// ErrSettlementInProgress means another replica held the settlement lock, so this run settled
+// nothing on purpose. It is neither a failure nor a successful settlement.
+var ErrSettlementInProgress = errors.New("another settlement run holds the settlement lock")
+
 type InvalidMessageError struct {
 	EventID string
 	Reason  string

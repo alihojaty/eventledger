@@ -2,11 +2,13 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/alihojaty/reliable-deposit-processor/pkg/domain"
 	"go.uber.org/zap"
 )
 
@@ -119,10 +121,17 @@ func (sw *SettlementWorker) runCycle(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		// Batches settled before the failure are real: report them, not 0.
 		if sw.observer != nil {
-			sw.observer.RecordSettlementRun(0, duration, err)
+			sw.observer.RecordSettlementRun(settledCount, duration, err)
+		}
+		if errors.Is(err, domain.ErrSettlementInProgress) {
+			// Another replica is settling; recorded as "skipped", which neither counts as a
+			// success nor refreshes the last-success timestamp.
+			return
 		}
 		sw.logger.Error("Periodic batch settlement cycle failed",
+			zap.Int64("settled_before_failure", settledCount),
 			zap.Error(err),
 			zap.Duration("duration", duration),
 		)
@@ -154,6 +163,10 @@ func (sw *SettlementWorker) StopAndFlush(ctx context.Context) {
 	duration := time.Since(start)
 	if sw.observer != nil {
 		sw.observer.RecordSettlementRun(settledCount, duration, err)
+	}
+	if errors.Is(err, domain.ErrSettlementInProgress) {
+		sw.logger.Info("Final settlement flush skipped: another replica is settling")
+		return
 	}
 	if err != nil {
 		sw.logger.Warn("Final settlement flush on shutdown encountered an error",

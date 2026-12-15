@@ -66,12 +66,8 @@ func StartTelemetryReporter(
 			case now := <-ticker.C:
 				snap := getSnapshot()
 
-				proc := snap.SessionProcessed
-				if proc == 0 && snap.MessagesProcessed >= snap.RestoredFromDB {
-					proc = snap.MessagesProcessed - snap.RestoredFromDB
-				}
-
-				fail := snap.MessagesInvalid + snap.MessagesRetried
+				proc := snap.MessagesProcessed
+				fail := snap.MessagesDLQ + snap.MessagesRetried
 				dup := snap.MessagesDuplicate
 
 				elapsedSec := now.Sub(lastTick).Seconds()

@@ -500,3 +500,35 @@ func TestProcessDeposit_PoisonRowIsIsolatedFromItsBatch(t *testing.T) {
 		t.Fatalf("expected the 39 valid rows stored, got %d", stored)
 	}
 }
+
+// While another session holds the namespaced settlement lock, a settlement run reports
+// ErrSettlementInProgress instead of pretending that nothing was pending.
+func TestSettlePendingDeposits_ReportsLockHeldByAnotherRun(t *testing.T) {
+	repo := setupTestRepo(t)
+	ctx := context.Background()
+
+	if err := repo.ProcessDeposit(ctx, &domain.DepositEvent{EventID: "evt-lock-1", UserID: 9, Currency: domain.CurrencyIRT,
+		Amount: decimal.RequireFromString("1000"), CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatalf("deposit: %v", err)
+	}
+
+	holder, err := repo.DB().Conn(ctx)
+	if err != nil {
+		t.Fatalf("conn: %v", err)
+	}
+	defer func() { _ = holder.Close() }()
+	if _, err := holder.ExecContext(ctx, "SELECT pg_advisory_lock(1163283527, 1)"); err != nil {
+		t.Fatalf("take lock: %v", err)
+	}
+
+	if settled, err := repo.SettlePendingDeposits(ctx); !errors.Is(err, domain.ErrSettlementInProgress) || settled != 0 {
+		t.Fatalf("expected ErrSettlementInProgress with 0 settled, got %d, %v", settled, err)
+	}
+
+	if _, err := holder.ExecContext(ctx, "SELECT pg_advisory_unlock(1163283527, 1)"); err != nil {
+		t.Fatalf("release lock: %v", err)
+	}
+	if settled, err := repo.SettlePendingDeposits(ctx); err != nil || settled != 1 {
+		t.Fatalf("after the lock is released the deposit must settle, got %d, %v", settled, err)
+	}
+}

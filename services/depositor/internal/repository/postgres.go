@@ -579,6 +579,10 @@ func settleAdaptively(
 			return total, fmt.Errorf("failed to execute settle_pending_deposits PL/pgSQL function: %w", err)
 		}
 
+		if settled < 0 {
+			// settle_pending_deposits() returns -1 when another replica holds the lock.
+			return total, domain.ErrSettlementInProgress
+		}
 		total += settled
 		if settled < current {
 			if current < settlementBatchLimit {

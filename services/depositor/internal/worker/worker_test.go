@@ -513,3 +513,37 @@ func TestSettlementWorker_Liveness(t *testing.T) {
 		t.Fatal("no cycle for three intervals must be reported as stuck")
 	}
 }
+
+type scriptedSettler struct {
+	settled int64
+	err     error
+}
+
+func (s *scriptedSettler) SettlePendingDeposits(context.Context) (int64, error) {
+	return s.settled, s.err
+}
+
+// Low-severity audit findings: a run skipped because another replica holds the settlement lock
+// must not look like a success (it used to refresh the last-success timestamp), and deposits
+// settled before a failure must still be counted (they used to be recorded as 0).
+func TestSettlementWorker_RecordsSkippedAndPartialRunsHonestly(t *testing.T) {
+	collector := metrics.NewCollector()
+
+	skipped := NewSettlementWorker(&scriptedSettler{err: domain.ErrSettlementInProgress}, time.Second, zap.NewNop(), collector)
+	skipped.runCycle(context.Background())
+	if got := testutil.ToFloat64(collector.SettlementRunsTotal.WithLabelValues(metrics.SettlementResultSkipped)); got != 1 {
+		t.Fatalf("expected one skipped run, got %v", got)
+	}
+	if got := testutil.ToFloat64(collector.SettlementLastSuccessUnixTime); got != 0 {
+		t.Fatalf("a skipped run must not refresh the last-success timestamp, got %v", got)
+	}
+
+	partial := NewSettlementWorker(&scriptedSettler{settled: 300, err: errors.New("connection reset")}, time.Second, zap.NewNop(), collector)
+	partial.runCycle(context.Background())
+	if got := testutil.ToFloat64(collector.SettledDepositsTotal); got != 300 {
+		t.Fatalf("deposits settled before a failure must be counted, got %v", got)
+	}
+	if got := testutil.ToFloat64(collector.SettlementRunsTotal.WithLabelValues(metrics.SettlementResultError)); got != 1 {
+		t.Fatalf("expected one failed run, got %v", got)
+	}
+}

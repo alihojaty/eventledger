@@ -88,6 +88,7 @@ func main() {
 
 	srv := server.NewDashboardServer(nc, db, cfg.GatewayURL, cfg.APIKey)
 	srv.SetMetrics(dashMetrics)
+	srv.SetLogger(log)
 	srv.SetAdminToken(cfg.DashboardAdminToken)
 	srv.SetSimulationAllowed(cfg.AllowSimulatedDeposits)
 	if cfg.GatewayCAFile != "" {

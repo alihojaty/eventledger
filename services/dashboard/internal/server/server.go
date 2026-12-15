@@ -31,6 +31,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/prometheus/client_golang/prometheus"
+	"go.uber.org/zap"
 )
 
 const (
@@ -228,6 +229,7 @@ type DashboardServer struct {
 	apiKeyHash     [32]byte
 	httpClient     *http.Client
 	metrics        *metrics.DashboardMetrics
+	logger         *zap.Logger
 	publishEnabled atomic.Bool
 	loadgenRunning atomic.Bool
 
@@ -328,6 +330,7 @@ func NewDashboardServer(nc *nats.Conn, db *sql.DB, extra ...string) *DashboardSe
 		sessionTTL:    defaultSessionTTL,
 		httpClient:    &http.Client{Timeout: 3 * time.Second},
 		metrics:       metrics.NewDashboardMetrics(prometheus.NewRegistry()),
+		logger:        zap.NewNop(),
 		gwSnaps:       make(map[string]cachedGatewaySnap),
 		cachedRecon: LedgerReconciliationReport{
 			IsBalanced:      true,
@@ -458,6 +461,13 @@ func (s *DashboardServer) revokeSession(id string) {
 	s.authMu.Lock()
 	delete(s.sessions, h)
 	s.authMu.Unlock()
+}
+
+// SetLogger sets the logger used for server-side error details.
+func (s *DashboardServer) SetLogger(l *zap.Logger) {
+	if l != nil {
+		s.logger = l
+	}
 }
 
 func (s *DashboardServer) SetMetrics(m *metrics.DashboardMetrics) {
@@ -1426,8 +1436,19 @@ func (s *DashboardServer) handleTriggerSettlement(w http.ResponseWriter, r *http
 		var batchSettled int64
 		err := s.db.QueryRowContext(r.Context(), "SELECT settle_pending_deposits(100000)").Scan(&batchSettled)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			s.internalError(w, "settlement failed", err)
 			return
+		}
+		if batchSettled < 0 {
+			// -1: a depositor replica is settling right now; nothing was done by this request.
+			if totalSettled == 0 {
+				writeJSON(w, http.StatusConflict, map[string]any{
+					"settled": false,
+					"error":   "a settlement run is already in progress; try again shortly",
+				})
+				return
+			}
+			break
 		}
 		totalSettled += batchSettled
 		if batchSettled < 100000 {
@@ -1437,11 +1458,19 @@ func (s *DashboardServer) handleTriggerSettlement(w http.ResponseWriter, r *http
 
 	s.invalidateReconCache()
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, http.StatusOK, map[string]any{
 		"settled":       true,
 		"settled_count": totalSettled,
 	})
+}
+
+// internalError logs the real error and returns a generic message: database, broker and network
+// error texts (hosts, SQL, constraint names) must not reach the browser.
+func (s *DashboardServer) internalError(w http.ResponseWriter, public string, err error) {
+	if s.logger != nil {
+		s.logger.Error(public, zap.Error(err))
+	}
+	writeJSON(w, http.StatusInternalServerError, map[string]any{"error": public})
 }
 
 func (s *DashboardServer) fetchDLQMessages(ctx context.Context, limit int) (uint64, []DLQInspectorItem) {
@@ -3148,6 +3177,8 @@ async function triggerSettlementNow() {
     if (res.ok && data.settled) {
       showToast('تسویه دسته‌ای انجام شد (' + Number(data.settled_count).toLocaleString() + ' تراکنش)', 'info');
       refresh();
+    } else if (res.status === 409) {
+      showToast('یک تسویه هم‌اکنون در حال اجراست؛ کمی بعد دوباره تلاش کنید', 'info');
     } else {
       showToast('خطا در اجرای تسویه دسته‌ای', 'warn');
     }
