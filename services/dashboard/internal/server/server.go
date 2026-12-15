@@ -1662,13 +1662,14 @@ func (s *DashboardServer) handleReplayDLQ(w http.ResponseWriter, r *http.Request
 		jetstream.WithMsgID(replayMsgID),
 	)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("failed to publish replayed event: %v", err), http.StatusInternalServerError)
+		s.internalError(w, "failed to publish the replayed event", err)
 		return
 	}
 
 	var deleteWarning string
 	if delErr := dlqStream.DeleteMsg(r.Context(), req.DLQSequence); delErr != nil {
-		deleteWarning = delErr.Error()
+		s.logger.Warn("Replayed event published but DLQ entry not deleted", zap.Uint64("dlq_sequence", req.DLQSequence), zap.Error(delErr))
+		deleteWarning = "the event was replayed but the DLQ entry could not be deleted; delete it manually"
 	}
 
 	s.invalidateReconCache()
@@ -1697,7 +1698,7 @@ func (s *DashboardServer) handleInjectInvalidEvent(w http.ResponseWriter, r *htt
 
 	_, err := s.js.Publish(r.Context(), subjectDepositEvents, []byte(poisonPayload), jetstream.WithMsgID(badEventID))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.internalError(w, "internal error", err)
 		return
 	}
 
@@ -1748,13 +1749,13 @@ func (s *DashboardServer) handleGatewaySendSingle(w http.ResponseWriter, r *http
 		Amount:   input.Amount,
 	})
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.internalError(w, "internal error", err)
 		return
 	}
 
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, s.gatewayURL+"/v1/deposits", bytes.NewReader(bodyBytes))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.internalError(w, "internal error", err)
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
@@ -1769,7 +1770,8 @@ func (s *DashboardServer) handleGatewaySendSingle(w http.ResponseWriter, r *http
 	if err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusServiceUnavailable)
-		_ = json.NewEncoder(w).Encode(map[string]any{"http_status": 503, "error": err.Error()})
+		s.logger.Warn("Gateway request from dashboard failed", zap.Error(err))
+		_ = json.NewEncoder(w).Encode(map[string]any{"http_status": 503, "error": "gateway unreachable"})
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
