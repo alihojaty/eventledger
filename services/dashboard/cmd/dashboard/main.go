@@ -50,13 +50,24 @@ func main() {
 	if err != nil {
 		log.Fatal("Failed to resolve API key configuration", zap.Error(err))
 	}
+	adminToken, err := resolveAdminToken()
+	if err != nil {
+		log.Fatal("Failed to resolve dashboard admin token", zap.Error(err))
+	}
+	if adminToken == "" {
+		log.Warn("DASHBOARD_ADMIN_TOKEN is not configured; interactive dashboard login is disabled and mutating actions are only reachable with an X-API-Key header")
+	}
+	natsOpts, err := resolveNATSAuth()
+	if err != nil {
+		log.Fatal("Failed to resolve NATS credentials", zap.Error(err))
+	}
 	port := getEnv("PORT", "8080")
 	metricsPort, err := strconv.Atoi(getEnv("METRICS_PORT", "9090"))
 	if err != nil || metricsPort <= 0 {
 		metricsPort = 9090
 	}
 
-	nc := connectNATSWithRetry(ctx, natsURL, log)
+	nc := connectNATSWithRetry(ctx, natsURL, log, natsOpts...)
 	if nc == nil {
 		return
 	}
@@ -83,6 +94,7 @@ func main() {
 
 	srv := server.NewDashboardServer(nc, db, gatewayURL, apiKey)
 	srv.SetMetrics(dashMetrics)
+	srv.SetAdminToken(adminToken)
 	if err := srv.StartNATSListener(ctx); err != nil {
 		log.Warn("Initial NATS listener registration delayed", zap.Error(err))
 	}
@@ -131,20 +143,20 @@ func main() {
 	_ = log.Sync()
 }
 
-func connectNATSWithRetry(ctx context.Context, natsURL string, log *zap.Logger) *nats.Conn {
+func connectNATSWithRetry(ctx context.Context, natsURL string, log *zap.Logger, extraOpts ...nats.Option) *nats.Conn {
 	backoff := 500 * time.Millisecond
+	opts := append([]nats.Option{
+		nats.Name("reliable-deposit-dashboard"),
+		nats.RetryOnFailedConnect(true),
+		nats.MaxReconnects(-1),
+		nats.ReconnectWait(1 * time.Second),
+	}, extraOpts...)
 	for {
-		nc, err := nats.Connect(
-			natsURL,
-			nats.Name("reliable-deposit-dashboard"),
-			nats.RetryOnFailedConnect(true),
-			nats.MaxReconnects(-1),
-			nats.ReconnectWait(1*time.Second),
-		)
+		nc, err := nats.Connect(natsURL, opts...)
 		if err == nil {
 			return nc
 		}
-		log.Warn("Waiting for NATS", zap.String("nats_url", natsURL), zap.Error(err))
+		log.Warn("Waiting for NATS", zap.String("nats_url", redactURL(natsURL)), zap.Error(err))
 		select {
 		case <-ctx.Done():
 			return nil
@@ -172,6 +184,57 @@ func resolveAPIKey() (string, error) {
 		return key, nil
 	}
 	return "", fmt.Errorf("either API_KEY_FILE or API_KEY must be provided")
+}
+
+// resolveAdminToken reads DASHBOARD_ADMIN_TOKEN_FILE or DASHBOARD_ADMIN_TOKEN. An empty result
+// disables interactive login; a configured but short token is rejected.
+func resolveAdminToken() (string, error) {
+	token := strings.TrimSpace(os.Getenv("DASHBOARD_ADMIN_TOKEN"))
+	if file := os.Getenv("DASHBOARD_ADMIN_TOKEN_FILE"); file != "" {
+		b, err := os.ReadFile(file)
+		if err != nil {
+			return "", fmt.Errorf("reading DASHBOARD_ADMIN_TOKEN_FILE: %w", err)
+		}
+		token = strings.TrimSpace(string(b))
+		if token == "" {
+			return "", fmt.Errorf("DASHBOARD_ADMIN_TOKEN_FILE %s is empty", file)
+		}
+	}
+	if token != "" && len(token) < server.MinAdminTokenLength {
+		return "", fmt.Errorf("dashboard admin token must be at least %d characters", server.MinAdminTokenLength)
+	}
+	return token, nil
+}
+
+// resolveNATSAuth builds NATS username/password options from NATS_USER and
+// NATS_PASSWORD_FILE (or NATS_PASSWORD). It returns no options when NATS_USER is unset.
+func resolveNATSAuth() ([]nats.Option, error) {
+	user := strings.TrimSpace(os.Getenv("NATS_USER"))
+	password := os.Getenv("NATS_PASSWORD")
+	if file := os.Getenv("NATS_PASSWORD_FILE"); file != "" {
+		b, err := os.ReadFile(file)
+		if err != nil {
+			return nil, fmt.Errorf("reading NATS_PASSWORD_FILE: %w", err)
+		}
+		password = string(b)
+	}
+	password = strings.TrimSpace(password)
+
+	switch {
+	case user == "" && password == "":
+		return nil, nil
+	case user == "" || password == "":
+		return nil, fmt.Errorf("NATS_USER and NATS_PASSWORD(_FILE) must be configured together")
+	default:
+		return []nats.Option{nats.UserInfo(user, password)}, nil
+	}
+}
+
+func redactURL(raw string) string {
+	if u, err := url.Parse(raw); err == nil {
+		return u.Redacted()
+	}
+	return "<unparseable url>"
 }
 
 func resolveDatabaseURL() (string, error) {

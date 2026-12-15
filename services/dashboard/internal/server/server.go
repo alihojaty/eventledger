@@ -37,9 +37,14 @@ const (
 	streamDepositsDLQ    = "DEPOSITS_DLQ"
 	maxDashboardBodySize = 32 * 1024 // 32 KB
 	dashboardSessionCook = "dashboard_session"
-	gatewaySnapGraceTTL  = 6 * time.Second
-	promCacheTTL         = 1500 * time.Millisecond
-	routeUnmatched       = "unmatched"
+	defaultSessionTTL    = 8 * time.Hour
+	maxActiveSessions    = 256
+	maxLoginBodySize     = 4 * 1024 // 4 KB
+	// MinAdminTokenLength is the minimum accepted length of DASHBOARD_ADMIN_TOKEN.
+	MinAdminTokenLength = 16
+	gatewaySnapGraceTTL = 6 * time.Second
+	promCacheTTL        = 1500 * time.Millisecond
+	routeUnmatched      = "unmatched"
 )
 
 type DepositorTelemetry struct {
@@ -151,6 +156,7 @@ type AggregatedResponse struct {
 	DBPendingDeposits int64                      `json:"db_pending_deposits"`
 	DLQTotalCount     uint64                     `json:"dlq_total_count"`
 	PublishEnabled    bool                       `json:"publish_enabled"`
+	SimulationAllowed bool                       `json:"simulation_allowed"`
 	Gateway           GatewayTelemetry           `json:"gateway"`
 	Prometheus        PrometheusTelemetry        `json:"prometheus"`
 	Reconciliation    LedgerReconciliationReport `json:"reconciliation"`
@@ -203,12 +209,23 @@ type DashboardServer struct {
 	prometheusURL  string
 	apiKey         string
 	apiKeyHash     [32]byte
-	uiSessionToken string
-	uiSessionHash  [32]byte
 	httpClient     *http.Client
 	metrics        *metrics.DashboardMetrics
 	publishEnabled atomic.Bool
 	loadgenRunning atomic.Bool
+
+	// simulationAllowed gates the simulated deposit generator toggle. It must stay false for any
+	// deployment whose ledger holds real balances (ALLOW_SIMULATED_DEPOSITS).
+	simulationAllowed atomic.Bool
+	cookieSecure      bool
+
+	// Interactive admin sessions. A session is only issued by POST /api/login after the caller
+	// proves knowledge of DASHBOARD_ADMIN_TOKEN; only SHA-256 hashes of session IDs are kept.
+	authMu         sync.Mutex
+	adminTokenSet  bool
+	adminTokenHash [32]byte
+	sessions       map[[32]byte]time.Time
+	sessionTTL     time.Duration
 
 	gwCacheMu sync.Mutex
 	gwSnaps   map[string]cachedGatewaySnap
@@ -267,28 +284,25 @@ func NewDashboardServer(nc *nats.Conn, db *sql.DB, extra ...string) *DashboardSe
 		promURL = "http://prometheus:9090"
 	}
 
-	tokenBytes := make([]byte, 32)
-	_, _ = rand.Read(tokenBytes)
-	sessionToken := hex.EncodeToString(tokenBytes)
-
 	s := &DashboardServer{
-		replicas:       make(map[string]DepositorTelemetry),
-		nc:             nc,
-		js:             js,
-		db:             db,
-		gatewayURL:     strings.TrimRight(gwURL, "/"),
-		gatewayHost:    gwHost,
-		gatewayPort:    gwPort,
-		publisherHost:  pubHost,
-		publisherPort:  pubPort,
-		prometheusURL:  strings.TrimRight(promURL, "/"),
-		apiKey:         key,
-		apiKeyHash:     sha256.Sum256([]byte(key)),
-		uiSessionToken: sessionToken,
-		uiSessionHash:  sha256.Sum256([]byte(sessionToken)),
-		httpClient:     &http.Client{Timeout: 3 * time.Second},
-		metrics:        metrics.NewDashboardMetrics(prometheus.NewRegistry()),
-		gwSnaps:        make(map[string]cachedGatewaySnap),
+		replicas:      make(map[string]DepositorTelemetry),
+		nc:            nc,
+		js:            js,
+		db:            db,
+		gatewayURL:    strings.TrimRight(gwURL, "/"),
+		gatewayHost:   gwHost,
+		gatewayPort:   gwPort,
+		publisherHost: pubHost,
+		publisherPort: pubPort,
+		prometheusURL: strings.TrimRight(promURL, "/"),
+		apiKey:        key,
+		apiKeyHash:    sha256.Sum256([]byte(key)),
+		cookieSecure:  strings.EqualFold(os.Getenv("DASHBOARD_COOKIE_SECURE"), "true"),
+		sessions:      make(map[[32]byte]time.Time),
+		sessionTTL:    defaultSessionTTL,
+		httpClient:    &http.Client{Timeout: 3 * time.Second},
+		metrics:       metrics.NewDashboardMetrics(prometheus.NewRegistry()),
+		gwSnaps:       make(map[string]cachedGatewaySnap),
 		cachedRecon: LedgerReconciliationReport{
 			IsBalanced:      true,
 			TotalLedgerUSDT: "0",
@@ -298,9 +312,110 @@ func NewDashboardServer(nc *nats.Conn, db *sql.DB, extra ...string) *DashboardSe
 			Discrepancies:   []LedgerDiscrepancyItem{},
 		},
 	}
-	initialPub := strings.EqualFold(os.Getenv("PUBLISH_ENABLED"), "true")
+	s.simulationAllowed.Store(strings.EqualFold(os.Getenv("ALLOW_SIMULATED_DEPOSITS"), "true"))
+	initialPub := s.simulationAllowed.Load() && strings.EqualFold(os.Getenv("PUBLISH_ENABLED"), "true")
 	s.publishEnabled.Store(initialPub)
 	return s
+}
+
+// SetAdminToken configures the secret required by POST /api/login. An empty token disables
+// interactive login entirely (fail closed). Changing the token invalidates all existing sessions.
+func (s *DashboardServer) SetAdminToken(token string) {
+	token = strings.TrimSpace(token)
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	s.adminTokenSet = token != ""
+	s.adminTokenHash = sha256.Sum256([]byte(token))
+	clear(s.sessions)
+}
+
+// SetSimulationAllowed enables or disables the simulated deposit generator controls.
+func (s *DashboardServer) SetSimulationAllowed(allowed bool) {
+	s.simulationAllowed.Store(allowed)
+	if !allowed {
+		s.publishEnabled.Store(false)
+	}
+}
+
+// SetSessionTTL overrides the lifetime of newly issued admin sessions.
+func (s *DashboardServer) SetSessionTTL(ttl time.Duration) {
+	if ttl <= 0 {
+		return
+	}
+	s.authMu.Lock()
+	s.sessionTTL = ttl
+	s.authMu.Unlock()
+}
+
+func newSessionID() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// issueSession stores a new session and returns its ID and expiry. Expired sessions are purged and,
+// when the store is full, the session closest to expiry is evicted so memory stays bounded.
+func (s *DashboardServer) issueSession(now time.Time) (string, time.Time, error) {
+	id, err := newSessionID()
+	if err != nil {
+		return "", time.Time{}, err
+	}
+
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+
+	for h, exp := range s.sessions {
+		if !now.Before(exp) {
+			delete(s.sessions, h)
+		}
+	}
+	if len(s.sessions) >= maxActiveSessions {
+		var oldestHash [32]byte
+		var oldestExp time.Time
+		first := true
+		for h, exp := range s.sessions {
+			if first || exp.Before(oldestExp) {
+				oldestHash, oldestExp, first = h, exp, false
+			}
+		}
+		delete(s.sessions, oldestHash)
+	}
+
+	expires := now.Add(s.sessionTTL)
+	s.sessions[sha256.Sum256([]byte(id))] = expires
+	return id, expires, nil
+}
+
+func (s *DashboardServer) validSession(id string, now time.Time) bool {
+	if id == "" {
+		return false
+	}
+	h := sha256.Sum256([]byte(id))
+
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+
+	exp, ok := s.sessions[h]
+	if !ok {
+		return false
+	}
+	if !now.Before(exp) {
+		delete(s.sessions, h)
+		return false
+	}
+	return true
+}
+
+func (s *DashboardServer) revokeSession(id string) {
+	if id == "" {
+		return
+	}
+	h := sha256.Sum256([]byte(id))
+	s.authMu.Lock()
+	delete(s.sessions, h)
+	s.authMu.Unlock()
 }
 
 func (s *DashboardServer) SetMetrics(m *metrics.DashboardMetrics) {
@@ -320,6 +435,8 @@ func (s *DashboardServer) RegisterRoutes(mux *http.ServeMux) {
 	}))
 	mux.HandleFunc("/", s.instrumentRootOrUnmatched(s.handleUI))
 	mux.HandleFunc("/api/stats", s.instrumentRoute("/api/stats", s.handleStats))
+	mux.HandleFunc("/api/login", s.instrumentRoute("/api/login", s.handleLogin))
+	mux.HandleFunc("/api/logout", s.instrumentRoute("/api/logout", s.handleLogout))
 	mux.HandleFunc("/api/publisher/toggle", s.instrumentRoute("/api/publisher/toggle", s.guardPost(s.handleTogglePublisher)))
 	mux.HandleFunc("/api/settlement/trigger", s.instrumentRoute("/api/settlement/trigger", s.guardPost(s.handleTriggerSettlement)))
 	mux.HandleFunc("/api/dlq/replay", s.instrumentRoute("/api/dlq/replay", s.guardPost(s.handleReplayDLQ)))
@@ -355,22 +472,113 @@ func (s *DashboardServer) instrumentRootOrUnmatched(rootHandler http.HandlerFunc
 	}
 }
 
+// rejectCrossSite enforces POST and blocks cross-origin / cross-site browser requests (CSRF).
+// It reports whether the request was rejected (a response has then already been written).
+func rejectCrossSite(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return true
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		if u, err := url.Parse(origin); err != nil || !strings.EqualFold(u.Host, r.Host) {
+			http.Error(w, "cross-origin request forbidden", http.StatusForbidden)
+			return true
+		}
+	}
+	if secSite := r.Header.Get("Sec-Fetch-Site"); secSite != "" &&
+		!strings.EqualFold(secSite, "same-origin") &&
+		!strings.EqualFold(secSite, "none") {
+		http.Error(w, "cross-site request forbidden", http.StatusForbidden)
+		return true
+	}
+	return false
+}
+
+func writeJSON(w http.ResponseWriter, status int, body any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+// handleLogin exchanges DASHBOARD_ADMIN_TOKEN for a short-lived, HttpOnly, SameSite=Strict session.
+func (s *DashboardServer) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if rejectCrossSite(w, r) {
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxLoginBodySize)
+	var req struct {
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"authenticated": false, "error": "invalid request body"})
+		return
+	}
+
+	s.authMu.Lock()
+	enabled := s.adminTokenSet
+	expected := s.adminTokenHash
+	s.authMu.Unlock()
+
+	if !enabled {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"authenticated": false,
+			"error":         "dashboard login is disabled: DASHBOARD_ADMIN_TOKEN is not configured",
+		})
+		return
+	}
+
+	provided := sha256.Sum256([]byte(strings.TrimSpace(req.Token)))
+	if subtle.ConstantTimeCompare(provided[:], expected[:]) != 1 {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"authenticated": false, "error": "invalid admin token"})
+		return
+	}
+
+	sessionID, expires, err := s.issueSession(time.Now())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"authenticated": false, "error": "failed to create session"})
+		return
+	}
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     dashboardSessionCook,
+		Value:    sessionID,
+		Path:     "/",
+		Expires:  expires,
+		MaxAge:   int(time.Until(expires).Seconds()),
+		HttpOnly: true,
+		Secure:   s.cookieSecure || r.TLS != nil,
+		SameSite: http.SameSiteStrictMode,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"authenticated": true,
+		"expires_at":    expires.UTC().Format(time.RFC3339),
+	})
+}
+
+func (s *DashboardServer) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if rejectCrossSite(w, r) {
+		return
+	}
+	if cookie, err := r.Cookie(dashboardSessionCook); err == nil {
+		s.revokeSession(cookie.Value)
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     dashboardSessionCook,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   s.cookieSecure || r.TLS != nil,
+		SameSite: http.SameSiteStrictMode,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"authenticated": false})
+}
+
 func (s *DashboardServer) guardPost(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		if origin := r.Header.Get("Origin"); origin != "" {
-			if u, err := url.Parse(origin); err != nil || !strings.EqualFold(u.Host, r.Host) {
-				http.Error(w, "cross-origin request forbidden", http.StatusForbidden)
-				return
-			}
-		}
-		if secSite := r.Header.Get("Sec-Fetch-Site"); secSite != "" &&
-			!strings.EqualFold(secSite, "same-origin") &&
-			!strings.EqualFold(secSite, "none") {
-			http.Error(w, "cross-site request forbidden", http.StatusForbidden)
+		if rejectCrossSite(w, r) {
 			return
 		}
 
@@ -387,9 +595,8 @@ func (s *DashboardServer) guardPost(next http.HandlerFunc) http.HandlerFunc {
 			}
 			authenticated = true
 		} else if cookie, err := r.Cookie(dashboardSessionCook); err == nil && cookie.Value != "" {
-			cookieHash := sha256.Sum256([]byte(cookie.Value))
-			if subtle.ConstantTimeCompare(cookieHash[:], s.uiSessionHash[:]) != 1 {
-				http.Error(w, "invalid dashboard session", http.StatusUnauthorized)
+			if !s.validSession(cookie.Value, time.Now()) {
+				http.Error(w, "invalid or expired dashboard session", http.StatusUnauthorized)
 				return
 			}
 			authenticated = true
@@ -958,6 +1165,7 @@ func (s *DashboardServer) handleStats(w http.ResponseWriter, r *http.Request) {
 		DBPendingDeposits: reconReport.PendingCount,
 		DLQTotalCount:     dlqTotal,
 		PublishEnabled:    s.publishEnabled.Load(),
+		SimulationAllowed: s.simulationAllowed.Load(),
 		Gateway:           gwTelemetry,
 		Prometheus:        promTelemetry,
 		Reconciliation:    reconReport,
@@ -1301,6 +1509,12 @@ func (s *DashboardServer) handleReplayDLQ(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	// A replay must correct an existing DLQ entry; it is not a generic "publish any deposit" API.
+	if req.DLQSequence == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"replayed": false, "error": "dlq_sequence is required"})
+		return
+	}
+
 	if s.js == nil {
 		http.Error(w, "jetstream not available", http.StatusServiceUnavailable)
 		return
@@ -1313,6 +1527,19 @@ func (s *DashboardServer) handleReplayDLQ(w http.ResponseWriter, r *http.Request
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"replayed": false,
 			"error":    err.Error(),
+		})
+		return
+	}
+
+	dlqStream, err := s.js.Stream(r.Context(), streamDepositsDLQ)
+	if err != nil {
+		http.Error(w, "dead-letter stream not available", http.StatusServiceUnavailable)
+		return
+	}
+	if _, err := dlqStream.GetMsg(r.Context(), req.DLQSequence); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{
+			"replayed": false,
+			"error":    fmt.Sprintf("dead-letter message #%d not found", req.DLQSequence),
 		})
 		return
 	}
@@ -1332,12 +1559,8 @@ func (s *DashboardServer) handleReplayDLQ(w http.ResponseWriter, r *http.Request
 	}
 
 	var deleteWarning string
-	if req.DLQSequence > 0 {
-		if dlqStream, err := s.js.Stream(r.Context(), streamDepositsDLQ); err == nil {
-			if delErr := dlqStream.DeleteMsg(r.Context(), req.DLQSequence); delErr != nil {
-				deleteWarning = delErr.Error()
-			}
-		}
+	if delErr := dlqStream.DeleteMsg(r.Context(), req.DLQSequence); delErr != nil {
+		deleteWarning = delErr.Error()
 	}
 
 	s.invalidateReconCache()
@@ -1375,6 +1598,13 @@ func (s *DashboardServer) handleInjectInvalidEvent(w http.ResponseWriter, r *htt
 }
 
 func (s *DashboardServer) handleTogglePublisher(w http.ResponseWriter, _ *http.Request) {
+	if !s.simulationAllowed.Load() {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"publish_enabled": false,
+			"error":           "simulated deposit generator is disabled (ALLOW_SIMULATED_DEPOSITS=false)",
+		})
+		return
+	}
 	newState := !s.publishEnabled.Load()
 	s.publishEnabled.Store(newState)
 
@@ -1576,14 +1806,13 @@ func (s *DashboardServer) handleGatewayLoadGen(w http.ResponseWriter, r *http.Re
 	})
 }
 
+// handleUI serves the dashboard page. It never grants a session: mutating actions require an
+// explicit POST /api/login with DASHBOARD_ADMIN_TOKEN (or an X-API-Key header).
 func (s *DashboardServer) handleUI(w http.ResponseWriter, _ *http.Request) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     dashboardSessionCook,
-		Value:    s.uiSessionToken,
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteStrictMode,
-	})
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write([]byte(dashboardHTML))
 }
@@ -2294,8 +2523,95 @@ const dashboardHTML = `<!DOCTYPE html>
   </div>
 </div>
 
+<div id="loginModal" class="fixed inset-0 bg-slate-900/40 backdrop-blur-sm hidden items-center justify-center p-4 z-50 transition-opacity">
+  <div class="bg-white border border-slate-200 rounded-3xl max-w-md w-full p-6 space-y-5 shadow-2xl animate-section">
+    <div class="flex justify-between items-center border-b border-slate-100 pb-4">
+      <div class="flex items-center gap-3">
+        <div class="w-10 h-10 rounded-2xl bg-amber-50 border border-amber-200 text-amber-600 flex items-center justify-center">
+          <i data-lucide="lock" class="w-5 h-5"></i>
+        </div>
+        <div>
+          <h3 class="text-base font-extrabold text-slate-900">ورود مدیر داشبورد</h3>
+          <p class="text-[11px] text-slate-500 mt-0.5">برای عملیات تغییر دهنده، توکن مدیر (DASHBOARD_ADMIN_TOKEN) لازم است.</p>
+        </div>
+      </div>
+      <button onclick="closeLoginModal(false)" class="w-8 h-8 rounded-xl bg-slate-100 text-slate-500 hover:bg-rose-50 hover:text-rose-600 flex items-center justify-center text-lg font-bold transition cursor-pointer">×</button>
+    </div>
+    <div>
+      <label for="adminTokenInput" class="block text-xs font-bold text-slate-700 mb-2">توکن مدیر:</label>
+      <input id="adminTokenInput" type="password" autocomplete="current-password" class="w-full bg-slate-50 border border-slate-200 rounded-2xl p-3 text-xs ltr-num focus:outline-none focus:ring-2 focus:ring-amber-500" onkeydown="if (event.key === 'Enter') { submitLogin(); }" />
+      <p id="loginError" class="text-[11px] text-rose-600 font-semibold mt-2"></p>
+    </div>
+    <div class="flex justify-end gap-3 pt-2">
+      <button onclick="closeLoginModal(false)" class="px-5 py-2.5 rounded-xl text-xs font-bold bg-slate-100 text-slate-700 hover:bg-slate-200 transition cursor-pointer">انصراف</button>
+      <button onclick="submitLogin()" class="px-5 py-2.5 rounded-xl text-xs font-bold bg-amber-600 text-white hover:bg-amber-700 shadow-md transition cursor-pointer">ورود</button>
+    </div>
+  </div>
+</div>
+
 <script>
 lucide.createIcons();
+
+let pendingLoginResolve = null;
+
+function requestAdminLogin() {
+  return new Promise(function(resolve) {
+    pendingLoginResolve = resolve;
+    document.getElementById('adminTokenInput').value = '';
+    document.getElementById('loginError').innerText = '';
+    const modal = document.getElementById('loginModal');
+    modal.classList.remove('hidden');
+    modal.classList.add('flex');
+    document.getElementById('adminTokenInput').focus();
+  });
+}
+
+function closeLoginModal(success) {
+  const modal = document.getElementById('loginModal');
+  modal.classList.add('hidden');
+  modal.classList.remove('flex');
+  document.getElementById('adminTokenInput').value = '';
+  if (pendingLoginResolve) {
+    const resolve = pendingLoginResolve;
+    pendingLoginResolve = null;
+    resolve(Boolean(success));
+  }
+}
+
+async function submitLogin() {
+  const token = document.getElementById('adminTokenInput').value;
+  const errorBox = document.getElementById('loginError');
+  try {
+    const res = await fetch('/api/login', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: token })
+    });
+    if (res.ok) {
+      showToast('ورود مدیر انجام شد', 'info');
+      closeLoginModal(true);
+      return;
+    }
+    errorBox.innerText = res.status === 503 ? 'ورود مدیر در این استقرار غیرفعال است' : 'توکن مدیر نامعتبر است';
+  } catch (e) {
+    errorBox.innerText = 'خطا در ارتباط با سرور';
+  }
+}
+
+// adminFetch sends a mutating request; on 401 it asks for the admin token once and retries.
+async function adminFetch(url, options) {
+  const opts = Object.assign({ credentials: 'same-origin' }, options || {});
+  const res = await fetch(url, opts);
+  if (res.status !== 401) {
+    return res;
+  }
+  const loggedIn = await requestAdminLogin();
+  if (!loggedIn) {
+    return res;
+  }
+  return fetch(url, opts);
+}
 
 let lastGlobalProc = null;
 let lastTick = Date.now();
@@ -2612,7 +2928,10 @@ async function refresh() {
     }
 
     const btn = document.getElementById('pubBtn');
-    if (d.publish_enabled) {
+    if (!d.simulation_allowed) {
+        btn.className = 'px-4 py-2.5 rounded-2xl text-xs font-bold shadow-sm flex items-center gap-2 bg-slate-200 text-slate-500 cursor-not-allowed';
+        btn.innerHTML = '<span class="w-2 h-2 rounded-full bg-slate-400"></span><span>Publisher: Disabled</span>';
+    } else if (d.publish_enabled) {
         btn.className = 'px-4 py-2.5 rounded-2xl text-xs font-bold transition-all duration-200 shadow-sm flex items-center gap-2 cursor-pointer bg-emerald-600 text-white hover:bg-emerald-700 active:scale-95';
         btn.innerHTML = '<span class="w-2 h-2 rounded-full bg-white animate-ping"></span><span>Publisher: Running</span>';
     } else {
@@ -2709,7 +3028,7 @@ async function refresh() {
 
 async function triggerSettlementNow() {
   try {
-    const res = await fetch('/api/settlement/trigger', { method: 'POST' });
+    const res = await adminFetch('/api/settlement/trigger', { method: 'POST' });
     const data = await res.json();
     if (res.ok && data.settled) {
       showToast('تسویه دسته‌ای انجام شد (' + Number(data.settled_count).toLocaleString() + ' تراکنش)', 'info');
@@ -2723,15 +3042,35 @@ async function triggerSettlementNow() {
 }
 
 async function togglePublisher() {
-  await fetch('/api/publisher/toggle', { method: 'POST' });
-  showToast('وضعیت انتشار پیام تغییر کرد', 'info');
-  refresh();
+  try {
+    const res = await adminFetch('/api/publisher/toggle', { method: 'POST' });
+    if (res.status === 403) {
+      showToast('تولید واریز شبیه سازی شده در این استقرار غیرفعال است', 'warn');
+      return;
+    }
+    if (!res.ok) {
+      showToast('تغییر وضعیت انتشار انجام نشد', 'warn');
+      return;
+    }
+    showToast('وضعیت انتشار پیام تغییر کرد', 'info');
+    refresh();
+  } catch (e) {
+    showToast('خطا در ارتباط با سرور', 'warn');
+  }
 }
 
 async function injectPoisonMessage() {
-  await fetch('/api/dlq/inject', { method: 'POST' });
-  showToast('پیام خراب تستی به استریم تزریق شد', 'warn');
-  setTimeout(refresh, 400);
+  try {
+    const res = await adminFetch('/api/dlq/inject', { method: 'POST' });
+    if (!res.ok) {
+      showToast('تزریق پیام خراب انجام نشد', 'warn');
+      return;
+    }
+    showToast('پیام خراب تستی به استریم تزریق شد', 'warn');
+    setTimeout(refresh, 400);
+  } catch (e) {
+    showToast('خطا در ارتباط با سرور', 'warn');
+  }
 }
 
 function openReplayModal(seq) {
@@ -2752,7 +3091,7 @@ async function submitReplay() {
   const seq = Number(document.getElementById('replaySeq').value);
   const payload = document.getElementById('replayPayload').value;
   try {
-    const res = await fetch('/api/dlq/replay', {
+    const res = await adminFetch('/api/dlq/replay', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ dlq_sequence: seq, new_payload: payload })
@@ -2773,13 +3112,17 @@ async function submitReplay() {
 async function runGatewayLoadgen(requests, concurrency, mode) {
   showToast('در حال اجرای عملیات بر روی Gateway...', 'info');
   try {
-    const res = await fetch('/api/gateway/loadgen', {
+    const res = await adminFetch('/api/gateway/loadgen', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ requests: requests, concurrency: concurrency, mode: mode })
     });
     if (res.status === 409) {
       showToast('یک تست بار در حال حاضر در حال اجراست', 'warn');
+      return;
+    }
+    if (!res.ok) {
+      showToast('اجرای تست بار مجاز نشد', 'warn');
       return;
     }
     const data = await res.json();

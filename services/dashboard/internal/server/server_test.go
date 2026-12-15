@@ -67,6 +67,7 @@ func TestDashboard_GuardPost_BlocksUnauthenticatedEvenWithoutOrigin(t *testing.T
 	}
 
 	srv := NewDashboardServer(nil, nil, "http://localhost:8081", "secret-api-key")
+	srv.SetSimulationAllowed(true)
 	mux := http.NewServeMux()
 	srv.RegisterRoutes(mux)
 
