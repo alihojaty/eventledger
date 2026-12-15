@@ -182,3 +182,42 @@ func TestDashboard_ReplayRequiresDLQSequence(t *testing.T) {
 		t.Fatalf("replay without dlq_sequence: expected 400, got %d", w.Code)
 	}
 }
+
+// Audit finding: /api/stats exposes balances, recent deposits and DLQ payloads, so it requires the
+// same authentication as the mutating endpoints; snapshots are shared between pollers.
+func TestDashboard_StatsRequiresAuthenticationAndIsCached(t *testing.T) {
+	srv, mux := newAuthTestServer(t, testAdminToken)
+	srv.prometheusURL = "http://127.0.0.1:1"
+	srv.publisherHost = "127.0.0.1"
+	srv.publisherPort = "1"
+
+	get := func(header, cookie string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "http://localhost:8080/api/stats", nil)
+		if header != "" {
+			req.Header.Set("X-API-Key", header)
+		}
+		if cookie != "" {
+			req.AddCookie(&http.Cookie{Name: dashboardSessionCook, Value: cookie})
+		}
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		return w
+	}
+
+	if w := get("", ""); w.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous /api/stats: expected 401, got %d", w.Code)
+	}
+	if w := get("wrong-key", ""); w.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong key: expected 401, got %d", w.Code)
+	}
+
+	cookie := sessionCookieFrom(t, postJSON(mux, "/api/login", `{"token":"`+testAdminToken+`"}`))
+	first := get("", cookie.Value)
+	if first.Code != http.StatusOK || !strings.Contains(first.Body.String(), `"reconciliation"`) {
+		t.Fatalf("authenticated /api/stats: expected 200 with a snapshot, got %d %s", first.Code, first.Body.String())
+	}
+	second := get("secret-api-key", "")
+	if second.Code != http.StatusOK || second.Body.String() != first.Body.String() {
+		t.Fatalf("a poll within the cache TTL must reuse the snapshot")
+	}
+}

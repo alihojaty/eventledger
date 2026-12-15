@@ -5,6 +5,8 @@ RUN_ID="${1:?Usage: $0 <RUN_ID> [EXPECTED_COUNT]}"
 EXPECTED_COUNT="${2:-5000000}"
 STACK_NAME="${STACK_NAME:-deposit}"
 DASHBOARD_URL="${DASHBOARD_URL:-http://localhost:8080/api/stats}"
+# /api/stats requires the API key (or an admin session).
+API_KEY_FILE="${API_KEY_FILE:-.secrets/api_key}"
 MAX_WAIT_SECONDS="${MAX_WAIT_SECONDS:-600}"
 
 if [[ ! "$RUN_ID" =~ ^[a-zA-Z0-9_.:-]+$ ]]; then
@@ -153,7 +155,7 @@ if [[ "$DB_DISC" != "0" ]]; then
     exit 1
 fi
 
-STATS_JSON="$(curl -sf "$DASHBOARD_URL" || echo '{}')"
+STATS_JSON="$(curl -sf -H "X-API-Key: $(cat "$API_KEY_FILE")" "$DASHBOARD_URL" || echo '{}')"
 IS_BALANCED="$(echo "$STATS_JSON" | grep -o '"is_balanced":[a-z]*' | cut -d: -f2 || echo "")"
 DISC_COUNT="$(echo "$STATS_JSON" | grep -o '"discrepancy_count":[0-9]*' | cut -d: -f2 || echo "")"
 if [[ -n "$IS_BALANCED" ]]; then

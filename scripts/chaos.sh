@@ -8,6 +8,9 @@ CHAOS_LOG="${CHAOS_LOG:-chaos.log}"
 DASHBOARD_STATS_URL="${DASHBOARD_STATS_URL:-http://localhost:8080/api/stats}"
 GATEWAY_STATS_URL="${GATEWAY_STATS_URL:-https://localhost:8081/stats}"
 GATEWAY_CA_FILE="${GATEWAY_CA_FILE:-.secrets/tls/ca.crt}"
+# Dashboard /api/stats and gateway /stats require the API key.
+API_KEY_FILE="${API_KEY_FILE:-.secrets/api_key}"
+API_KEY_HEADER="X-API-Key: $(cat "$API_KEY_FILE" 2>/dev/null || true)"
 MIN_PUB_REPLICAS="${MIN_PUB_REPLICAS:-1}"
 MAX_PUB_REPLICAS="${MAX_PUB_REPLICAS:-6}"
 MIN_SLEEP_SECONDS="${MIN_SLEEP_SECONDS:-45}"
@@ -36,7 +39,7 @@ sample_cluster_state() {
     pub_running="$(docker ps -qf "name=${PUB_SERVICE}" | wc -l | tr -d ' ')"
     pub_healthy="$(count_healthy_publishers)"
 
-    stats_json="$(curl -sf --max-time 2 "$DASHBOARD_STATS_URL" || (sleep 0.2 && curl -sf --max-time 2 "$DASHBOARD_STATS_URL") || curl -sf --max-time 2 --cacert "$GATEWAY_CA_FILE" "$GATEWAY_STATS_URL" || echo '{}')"
+    stats_json="$(curl -sf --max-time 2 -H "$API_KEY_HEADER" "$DASHBOARD_STATS_URL" || (sleep 0.2 && curl -sf --max-time 2 -H "$API_KEY_HEADER" "$DASHBOARD_STATS_URL") || curl -sf --max-time 2 -H "$API_KEY_HEADER" --cacert "$GATEWAY_CA_FILE" "$GATEWAY_STATS_URL" || echo '{}')"
     gw_total="$(echo "$stats_json" | grep -o '"total_requests":[0-9]*' | head -n 1 | cut -d: -f2 || echo 0)"
     gw_5xx="$(echo "$stats_json" | grep -o '"upstream_error_5xx":[0-9]*' | head -n 1 | cut -d: -f2 || echo 0)"
     echo "[$ts] [TELEMETRY] publisher_replicas=${pub_running} publisher_healthy=${pub_healthy} gateway_total_reqs=${gw_total:-0} gateway_5xx=${gw_5xx:-0}" | tee -a "$CHAOS_LOG"

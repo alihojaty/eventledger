@@ -337,7 +337,8 @@ func (h *GatewayHandler) NewRouter() *gin.Engine {
 
 	r.GET("/healthz", h.handleHealthz)
 	r.GET("/readyz", h.handleReadyz)
-	r.GET("/stats", h.handleStats)
+	// Request counters and limiter configuration are operational data: API key required.
+	r.GET("/stats", h.authMiddleware(), h.handleStats)
 
 	v1 := r.Group("/v1")
 	v1.Use(h.authMiddleware(), h.rateLimitMiddleware(), h.bodyLimitMiddleware(MaxBodyBytes))

@@ -696,7 +696,9 @@ func (r *PostgresRepository) GetRecentProcessedDeposits(ctx context.Context, lim
 				TO_CHAR(processed_at, 'HH24:MI:SS.MS') AS processed_at,
 				processed_at AS raw_processed_at
 			FROM deposits
-			ORDER BY event_id DESC
+			-- Recent by time (event_id is a random key); the BRIN index bounds the scan.
+			WHERE processed_at > now() - INTERVAL '1 day'
+			ORDER BY processed_at DESC, event_id DESC
 			LIMIT $1
 		)
 		SELECT

@@ -365,3 +365,23 @@ func TestGateway_XForwardedForIsNotTrustedByDefault(t *testing.T) {
 		t.Fatalf("spoofed X-Forwarded-For must not reset the throttle: expected 429, got %d", code)
 	}
 }
+
+// Audit finding: gateway /stats (request counters, limiter config) requires the API key.
+func TestGateway_StatsRequiresAPIKey(t *testing.T) {
+	router, _ := setupBufconnGatewayWithMetrics(t, nil)
+
+	req := httptest.NewRequest(http.MethodGet, "/stats", nil)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous /stats: expected 401, got %d", w.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/stats", nil)
+	req.Header.Set(HeaderAPIKey, "secret-test-key")
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("/stats with API key: expected 200, got %d", w.Code)
+	}
+}

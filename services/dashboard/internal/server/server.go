@@ -46,7 +46,9 @@ const (
 	MinAdminTokenLength = 16
 	gatewaySnapGraceTTL = 6 * time.Second
 	promCacheTTL        = 1500 * time.Millisecond
-	routeUnmatched      = "unmatched"
+	// statsCacheTTL bounds how often /api/stats fans out to its backends, however many pollers.
+	statsCacheTTL  = time.Second
+	routeUnmatched = "unmatched"
 )
 
 type DepositorTelemetry struct {
@@ -248,6 +250,10 @@ type DashboardServer struct {
 	promCacheMu sync.Mutex
 	cachedProm  PrometheusTelemetry
 	lastPromAt  time.Time
+
+	statsMu      sync.Mutex
+	statsBody    []byte
+	statsBuiltAt time.Time
 
 	reconMu       sync.Mutex
 	cachedRecon   LedgerReconciliationReport
@@ -470,7 +476,7 @@ func (s *DashboardServer) RegisterRoutes(mux *http.ServeMux) {
 		_, _ = w.Write([]byte("ok"))
 	}))
 	mux.HandleFunc("/", s.instrumentRootOrUnmatched(s.handleUI))
-	mux.HandleFunc("/api/stats", s.instrumentRoute("/api/stats", s.handleStats))
+	mux.HandleFunc("/api/stats", s.instrumentRoute("/api/stats", s.guardGet(s.handleCachedStats)))
 	mux.HandleFunc("/api/login", s.instrumentRoute("/api/login", s.handleLogin))
 	mux.HandleFunc("/api/logout", s.instrumentRoute("/api/logout", s.handleLogout))
 	mux.HandleFunc("/api/publisher/toggle", s.instrumentRoute("/api/publisher/toggle", s.guardPost(s.handleTogglePublisher)))
@@ -612,38 +618,52 @@ func (s *DashboardServer) handleLogout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"authenticated": false})
 }
 
+// authenticate accepts either a valid X-API-Key header or a valid admin session cookie. It writes
+// a 401 response and returns false otherwise.
+func (s *DashboardServer) authenticate(w http.ResponseWriter, r *http.Request) bool {
+	if providedKey := r.Header.Get("X-API-Key"); providedKey != "" {
+		providedHash := sha256.Sum256([]byte(providedKey))
+		if s.apiKey == "" || subtle.ConstantTimeCompare(providedHash[:], s.apiKeyHash[:]) != 1 {
+			http.Error(w, "invalid X-API-Key", http.StatusUnauthorized)
+			return false
+		}
+		return true
+	}
+	if cookie, err := r.Cookie(dashboardSessionCook); err == nil && cookie.Value != "" {
+		if !s.validSession(cookie.Value, time.Now()) {
+			http.Error(w, "invalid or expired dashboard session", http.StatusUnauthorized)
+			return false
+		}
+		return true
+	}
+	http.Error(w, "authentication required", http.StatusUnauthorized)
+	return false
+}
+
 func (s *DashboardServer) guardPost(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if rejectCrossSite(w, r) {
 			return
 		}
-
-		authenticated := false
-		if providedKey := r.Header.Get("X-API-Key"); providedKey != "" {
-			if s.apiKey == "" {
-				http.Error(w, "invalid X-API-Key", http.StatusUnauthorized)
-				return
-			}
-			providedHash := sha256.Sum256([]byte(providedKey))
-			if subtle.ConstantTimeCompare(providedHash[:], s.apiKeyHash[:]) != 1 {
-				http.Error(w, "invalid X-API-Key", http.StatusUnauthorized)
-				return
-			}
-			authenticated = true
-		} else if cookie, err := r.Cookie(dashboardSessionCook); err == nil && cookie.Value != "" {
-			if !s.validSession(cookie.Value, time.Now()) {
-				http.Error(w, "invalid or expired dashboard session", http.StatusUnauthorized)
-				return
-			}
-			authenticated = true
-		}
-
-		if !authenticated {
-			http.Error(w, "authentication required", http.StatusUnauthorized)
+		if !s.authenticate(w, r) {
 			return
 		}
-
 		r.Body = http.MaxBytesReader(w, r.Body, maxDashboardBodySize)
+		next(w, r)
+	}
+}
+
+// guardGet protects read endpoints that expose ledger data (balances, deposits, DLQ payloads).
+func (s *DashboardServer) guardGet(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !s.authenticate(w, r) {
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
 		next(w, r)
 	}
 }
@@ -1003,6 +1023,8 @@ func (s *DashboardServer) fetchGatewayTelemetry(ctx context.Context) GatewayTele
 			if err != nil {
 				return
 			}
+			// Gateway /stats requires the API key.
+			req.Header.Set("X-API-Key", s.apiKey)
 			resp, err := s.httpClient.Do(req)
 			if err != nil {
 				return
@@ -1073,7 +1095,49 @@ func (s *DashboardServer) fetchGatewayTelemetry(ctx context.Context) GatewayTele
 	return agg
 }
 
-func (s *DashboardServer) handleStats(w http.ResponseWriter, r *http.Request) {
+// recentDepositWindows are tried in order until enough deposits are found. The previous query sorted
+// by event_id (random UUIDs, i.e. not by time at all); filtering on processed_at lets the BRIN index
+// from migration 000006 skip everything outside the window, so the sort only sees recent rows.
+var recentDepositWindows = []string{"5 minutes", "1 hour", "1 day", "30 days"}
+
+func (s *DashboardServer) queryRecentDeposits(ctx context.Context, limit int) []RecentDepositItem {
+	const query = `
+		SELECT
+			ROW_NUMBER() OVER (ORDER BY processed_at DESC, event_id DESC) AS rn,
+			event_id,
+			user_id,
+			currency,
+			TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM amount::TEXT)),
+			is_settled,
+			TO_CHAR(processed_at, 'YYYY-MM-DD HH24:MI:SS')
+		FROM deposits
+		WHERE processed_at > now() - $1::interval
+		ORDER BY processed_at DESC, event_id DESC
+		LIMIT $2
+	`
+	var items []RecentDepositItem
+	for _, window := range recentDepositWindows {
+		rows, err := s.db.QueryContext(ctx, query, window, limit)
+		if err != nil {
+			return items
+		}
+		items = items[:0]
+		for rows.Next() {
+			var item RecentDepositItem
+			if err := rows.Scan(&item.OrderNum, &item.EventID, &item.UserID, &item.Currency, &item.Amount, &item.IsSettled, &item.ProcessedAt); err == nil {
+				items = append(items, item)
+			}
+		}
+		_ = rows.Close()
+		if len(items) >= limit {
+			break
+		}
+	}
+	return items
+}
+
+// collectStats builds one /api/stats snapshot.
+func (s *DashboardServer) collectStats(r *http.Request) AggregatedResponse {
 	s.mu.RLock()
 	replicasList := make([]DepositorTelemetry, 0, len(s.replicas))
 	var totalWorkers int
@@ -1127,31 +1191,7 @@ func (s *DashboardServer) handleStats(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if s.db != nil {
-		// Uses backward primary-key index scan on event_id DESC to avoid a sequential sort over millions of rows
-		rows, err := s.db.QueryContext(r.Context(), `
-			SELECT
-				ROW_NUMBER() OVER (ORDER BY sub.processed_at DESC, sub.event_id DESC) AS rn,
-				sub.event_id,
-				sub.user_id,
-				sub.currency,
-				TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM sub.amount::TEXT)),
-				sub.is_settled,
-				TO_CHAR(sub.processed_at, 'YYYY-MM-DD HH24:MI:SS')
-			FROM (
-				SELECT event_id, user_id, currency, amount, is_settled, processed_at
-				FROM deposits
-				ORDER BY event_id DESC
-				LIMIT 15
-			) sub
-		`)
-		if err == nil {
-			defer func() { _ = rows.Close() }()
-			for rows.Next() {
-				var item RecentDepositItem
-				_ = rows.Scan(&item.OrderNum, &item.EventID, &item.UserID, &item.Currency, &item.Amount, &item.IsSettled, &item.ProcessedAt)
-				recentDeposits = append(recentDeposits, item)
-			}
-		}
+		recentDeposits = s.queryRecentDeposits(r.Context(), 15)
 
 		balRows, err := s.db.QueryContext(r.Context(), `
 			SELECT user_id,
@@ -1211,9 +1251,34 @@ func (s *DashboardServer) handleStats(w http.ResponseWriter, r *http.Request) {
 		DLQMessages:       dlqItems,
 		Balances:          balances,
 	}
+	return resp
+}
+
+// handleCachedStats serves /api/stats from a snapshot that is rebuilt at most once per
+// statsCacheTTL. Building a snapshot fans out to Postgres, JetStream (up to 64 DLQ reads),
+// Prometheus and every gateway/publisher replica; concurrent pollers wait for one build and share
+// it instead of multiplying that load.
+func (s *DashboardServer) handleCachedStats(w http.ResponseWriter, r *http.Request) {
+	s.statsMu.Lock()
+	if s.statsBody == nil || time.Since(s.statsBuiltAt) >= statsCacheTTL {
+		// Detached from the caller: a client that disconnects must not leave a half-built snapshot.
+		buildCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		resp := s.collectStats(r.WithContext(buildCtx))
+		cancel()
+		body, err := json.Marshal(resp)
+		if err != nil {
+			s.statsMu.Unlock()
+			http.Error(w, "failed to encode stats", http.StatusInternalServerError)
+			return
+		}
+		s.statsBody = body
+		s.statsBuiltAt = time.Now()
+	}
+	body := s.statsBody
+	s.statsMu.Unlock()
 
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(resp)
+	_, _ = w.Write(body)
 }
 
 func (s *DashboardServer) getReconciliationAndCount(ctx context.Context, currentGlobalProc uint64) (int64, LedgerReconciliationReport) {
@@ -2565,11 +2630,15 @@ const dashboardHTML = `<!DOCTYPE html>
 <script>
 lucide.createIcons();
 
-let pendingLoginResolve = null;
+// Everyone waiting for a login (stats polling, buttons) shares one modal and one outcome.
+let loginWaiters = [];
 
 function requestAdminLogin() {
   return new Promise(function(resolve) {
-    pendingLoginResolve = resolve;
+    loginWaiters.push(resolve);
+    if (loginWaiters.length > 1) {
+      return;
+    }
     document.getElementById('adminTokenInput').value = '';
     document.getElementById('loginError').innerText = '';
     const modal = document.getElementById('loginModal');
@@ -2584,11 +2653,9 @@ function closeLoginModal(success) {
   modal.classList.add('hidden');
   modal.classList.remove('flex');
   document.getElementById('adminTokenInput').value = '';
-  if (pendingLoginResolve) {
-    const resolve = pendingLoginResolve;
-    pendingLoginResolve = null;
-    resolve(Boolean(success));
-  }
+  const waiters = loginWaiters;
+  loginWaiters = [];
+  waiters.forEach(function(resolve) { resolve(Boolean(success)); });
 }
 
 async function submitLogin() {
@@ -2812,7 +2879,14 @@ function getPubStatusBadge(pub) {
 
 async function refresh() {
   try {
-    const res = await fetch('/api/stats');
+    const res = await fetch('/api/stats', { credentials: 'same-origin' });
+    if (res.status === 401) {
+      // Ledger data requires a login; ask once and let the next poll load the data.
+      if (loginWaiters.length === 0) {
+        requestAdminLogin();
+      }
+      return;
+    }
     const d = await res.json();
     
     setText('pubReplicas', d.publisher_replicas || 0);
