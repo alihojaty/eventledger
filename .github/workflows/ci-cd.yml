@@ -100,14 +100,32 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}/${{ matrix.service }}
 
-      - name: Build and push Docker image
+      # Build locally first so the image is scanned before anything is pushed.
+      - name: Build Docker image
         uses: docker/build-push-action@v5
         with:
           context: .
           file: services/${{ matrix.service }}/Dockerfile
-          push: true
+          load: true
+          push: false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             GIT_REVISION=${{ github.sha }}
             SERVICE_VERSION=${{ github.ref_name }}
+
+      - name: Scan image for known vulnerabilities
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ghcr.io/${{ github.repository }}/${{ matrix.service }}:${{ steps.meta.outputs.version }}
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: '1'
+
+      - name: Push Docker image
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && docker push "$tag"
+          done <<< "$TAGS"

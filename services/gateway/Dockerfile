@@ -1,4 +1,4 @@
-FROM golang:1.26-alpine AS builder
+FROM golang:1.26-alpine@sha256:27f2d3b83cfc5803c8078f8e730af0f7c431bf067afaec8f60a36fb763187cba AS builder
 
 WORKDIR /workspace
 
@@ -23,7 +23,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -mod=vendor -buildvcs=false \
     -ldflags="-s -w -X github.com/alihojaty/reliable-deposit-processor/pkg/metricsx.Revision=${GIT_REVISION} -X github.com/alihojaty/reliable-deposit-processor/pkg/metricsx.Version=${SERVICE_VERSION}" \
     -o /app/gateway ./cmd/gateway
 
-FROM alpine:3.20
+FROM alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
 RUN apk add --no-cache ca-certificates tzdata wget
 # Run as an unprivileged user (uid/gid 10001); Docker secrets with private keys are mounted for it.
 RUN addgroup -S -g 10001 app && adduser -S -D -H -u 10001 -G app app

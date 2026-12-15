@@ -105,7 +105,7 @@ secrets:
 
 services:
   postgres:
-    image: postgres:18-alpine
+    image: postgres:18-alpine@sha256:9ba53c7d41ea093baf5c1ba635ba5434c4f979880527d49bb7d9237d3193085b
     command:
       - "postgres"
       - "-c"
@@ -207,7 +207,7 @@ services:
         order: stop-first
 
   nats:
-    image: nats:2.10-alpine
+    image: nats:2.10-alpine@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927
     # Every client must authenticate (see deploy/nats/nats-server.conf). The passwords are read
     # from Docker secrets and exported for the config's $NATS_*_PASSWORD references.
     entrypoint: ["/bin/sh", "-c"]
@@ -634,7 +634,7 @@ services:
         window: 60s
 
   postgres-backup:
-    image: postgres:18-alpine
+    image: postgres:18-alpine@sha256:9ba53c7d41ea093baf5c1ba635ba5434c4f979880527d49bb7d9237d3193085b
     # Periodic pg_dump as the read-only deposit_backup role over verify-full TLS (audit finding H7).
     user: "70:70"
     entrypoint: ["/bin/sh", "/usr/local/bin/backup.sh"]
@@ -686,7 +686,7 @@ services:
         window: 120s
 
   prometheus:
-    image: prom/prometheus:v2.55.1
+    image: prom/prometheus:v2.55.1@sha256:2659f4c2ebb718e7695cb9b25ffa7d6be64db013daba13e05c875451cf51b0d3
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"
       - "--storage.tsdb.path=/prometheus"
@@ -765,7 +765,7 @@ services:
         window: 60s
 
   grafana:
-    image: grafana/grafana-oss:11.2.0
+    image: grafana/grafana-oss:11.2.0@sha256:408afb9726de5122b00a2576763a8a57a3c86d5b0eff5305bc994ceb3eb96c3f
     networks:
       - deposit_overlay
     ports:

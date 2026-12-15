@@ -50,7 +50,7 @@ proto:
 registry:
 	@if ! docker ps --format '{{.Names}}' | grep -q '^local-registry$$'; then \
 	   echo "==> Starting local Docker registry (registry:2) on $(REGISTRY)..."; \
-	   docker run -d --restart=always -p 5000:5000 --name local-registry registry:2 >/dev/null 2>&1 || docker start local-registry >/dev/null; \
+	   docker run -d --restart=always -p 5000:5000 --name local-registry registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373 >/dev/null 2>&1 || docker start local-registry >/dev/null; \
 	fi
 
 images: registry
@@ -271,7 +271,7 @@ metrics-check:
 # Validates recording/alerting rules and runs the alert unit tests (no running stack needed).
 rules-check:
 	@echo "==> Verifying Prometheus rules via promtool check rules / test rules..."
-	@docker run --rm -v "$(CURDIR)/deploy/prometheus/rules:/rules:ro" --entrypoint /bin/promtool prom/prometheus:v2.55.1 \
+	@docker run --rm -v "$(CURDIR)/deploy/prometheus/rules:/rules:ro" --entrypoint /bin/promtool prom/prometheus:v2.55.1@sha256:2659f4c2ebb718e7695cb9b25ffa7d6be64db013daba13e05c875451cf51b0d3 \
 	   check rules /rules/recording_rules.yml /rules/alert_rules.yml
-	@docker run --rm -v "$(CURDIR)/deploy/prometheus/rules:/rules:ro" --entrypoint /bin/promtool prom/prometheus:v2.55.1 \
+	@docker run --rm -v "$(CURDIR)/deploy/prometheus/rules:/rules:ro" --entrypoint /bin/promtool prom/prometheus:v2.55.1@sha256:2659f4c2ebb718e7695cb9b25ffa7d6be64db013daba13e05c875451cf51b0d3 \
 	   test rules /rules/tests/alert_rules_test.yml

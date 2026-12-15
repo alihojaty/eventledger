@@ -1181,12 +1181,14 @@ func (s *DashboardServer) collectStats(r *http.Request) AggregatedResponse {
 	var dbCount int64
 	var recentDeposits []RecentDepositItem
 	var balances []UserBalanceRow
+	// Without a database there is no reconciliation result: never report "balanced" by default.
 	reconReport := LedgerReconciliationReport{
-		IsBalanced:      true,
+		IsBalanced:      false,
+		Status:          ReconciliationPending,
 		TotalLedgerUSDT: "0",
 		TotalLedgerBTC:  "0",
 		TotalLedgerIRT:  "0",
-		CheckedAt:       time.Now().Format("15:04:05"),
+		CheckedAt:       "—",
 		Discrepancies:   []LedgerDiscrepancyItem{},
 	}
 
@@ -1884,9 +1886,22 @@ func (s *DashboardServer) handleGatewayLoadGen(w http.ResponseWriter, r *http.Re
 	})
 }
 
+// dashboardCSP limits where the page may load code from and talk to. Scripts only come from this
+// origin and the two pinned CDNs; the page can only call back to its own origin (connect-src) and
+// cannot be framed. 'unsafe-inline' is still required by the inline script/handlers of the page
+// and by the Tailwind Play CDN, which injects generated styles at runtime.
+const dashboardCSP = "default-src 'self'; " +
+	"script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com https://cdn.jsdelivr.net; " +
+	"style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com; " +
+	"font-src 'self' data: https://cdn.jsdelivr.net https://fonts.gstatic.com; " +
+	"img-src 'self' data:; " +
+	"connect-src 'self'; " +
+	"object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+
 // handleUI serves the dashboard page. It never grants a session: mutating actions require an
 // explicit POST /api/login with DASHBOARD_ADMIN_TOKEN (or an X-API-Key header).
 func (s *DashboardServer) handleUI(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Security-Policy", dashboardCSP)
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
@@ -1902,10 +1917,12 @@ const dashboardHTML = `<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Enterprise Cluster Dashboard — Deposit Processor</title>
-<script src="https://cdn.tailwindcss.com"></script>
-<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-<script src="https://unpkg.com/lucide@latest"></script>
-<link href="https://cdn.jsdelivr.net/gh/rastikerdar/vazirmatn@v33.003/Vazirmatn-font-face.css" rel="stylesheet" type="text/css" />
+<!-- Third-party assets are pinned to exact versions with Subresource Integrity (the Tailwind Play
+     CDN is only version-pinned: it serves no SRI-able static build). See dashboardCSP. -->
+<script src="https://cdn.tailwindcss.com/3.4.17"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.3/dist/chart.umd.min.js" integrity="sha256-qnKBpGsr7nLVfYf3EP99TghbbERoGw63lVbdJRPJbqg=" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/lucide@1.92.0/dist/umd/lucide.min.js" integrity="sha256-KYVtcSHUPQdMv5Ck9VW79aNbloeS7p9A0AcO4EFPJrg=" crossorigin="anonymous"></script>
+<link href="https://cdn.jsdelivr.net/gh/rastikerdar/vazirmatn@v33.003/Vazirmatn-font-face.css" integrity="sha256-Ce2n2f0LHJi13zHXyGYVFEnJHNbUttI6XwsXU2zMfXA=" crossorigin="anonymous" rel="stylesheet" type="text/css" />
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700;800&display=swap" rel="stylesheet">
 <style>
   :root {
@@ -2298,7 +2315,7 @@ const dashboardHTML = `<!DOCTYPE html>
           <i data-lucide="scale" class="w-4 h-4"></i>
         </div>
       </div>
-      <div class="text-base font-extrabold text-emerald-600 mt-1" id="reconBadge">Verified OK</div>
+      <div class="text-base font-extrabold text-slate-400 mt-1" id="reconBadge">Not checked yet</div>
       <div class="mt-1.5 text-[11px] text-slate-500 font-medium">تراز تراکنش‌های تسویه‌شده</div>
     </div>
 
@@ -2878,6 +2895,9 @@ function getPubStatusBadge(pub) {
 }
 
 async function refresh() {
+  if (loginWaiters.length > 0) {
+    return; // paused until the admin logs in
+  }
   try {
     const res = await fetch('/api/stats', { credentials: 'same-origin' });
     if (res.status === 401) {
