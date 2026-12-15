@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -345,5 +346,79 @@ func TestProcessor_IdempotencyConflict_MovesToDLQThenAck(t *testing.T) {
 	}
 	if got := testutil.ToFloat64(collector.MessagesTotal.WithLabelValues(metrics.ResultDuplicate)); got != 0 {
 		t.Errorf("a conflict must not be counted as a duplicate, got %v", got)
+	}
+}
+
+type slowRepo struct {
+	calls atomic.Int64
+}
+
+func (r *slowRepo) ProcessDeposit(_ context.Context, _ *domain.DepositEvent) error {
+	r.calls.Add(1)
+	time.Sleep(2 * time.Millisecond)
+	return nil
+}
+func (r *slowRepo) GetBalance(context.Context, int, string) (decimal.Decimal, error) {
+	return decimal.Zero, nil
+}
+func (r *slowRepo) Close() error { return nil }
+
+type countingMsg struct {
+	data   []byte
+	acks   atomic.Int64
+	naks   atomic.Int64
+	nakDur atomic.Int64
+}
+
+func (m *countingMsg) Data() []byte { return m.data }
+func (m *countingMsg) Ack() error   { m.acks.Add(1); return nil }
+func (m *countingMsg) NakWithDelay(d time.Duration) error {
+	m.naks.Add(1)
+	m.nakDur.Store(int64(d))
+	return nil
+}
+
+// Audit finding M1: messages delivered while shutdown runs must neither race with the in-flight
+// WaitGroup (sync: WaitGroup misuse) nor be processed after StopAccepting; they are handed back
+// immediately with NAK(0).
+func TestProcessor_StopAcceptingIsRaceFreeAndNaksLateMessages(t *testing.T) {
+	repo := &slowRepo{}
+	var wg sync.WaitGroup
+	proc := NewProcessor(context.Background(), &wg, repo, &mockBroker{}, 5*time.Second, zap.NewNop(), nil)
+	payload := []byte(`{"event_id":"evt-shutdown","user_id":1,"currency":"USDT","amount":"1","created_at":"2026-10-04T10:00:00Z"}`)
+
+	var senders sync.WaitGroup
+	msgs := make([]*countingMsg, 400)
+	for i := range msgs {
+		msgs[i] = &countingMsg{data: payload}
+		senders.Add(1)
+		go func(m *countingMsg) {
+			defer senders.Done()
+			proc.HandleMessage(1, m)
+		}(msgs[i])
+		if i == 200 {
+			proc.StopAccepting()
+			wg.Wait() // must not panic or return while a registered message is still running
+		}
+	}
+	senders.Wait()
+	wg.Wait()
+
+	var acked, naked int64
+	for _, m := range msgs {
+		acked += m.acks.Load()
+		naked += m.naks.Load()
+		if m.naks.Load() == 1 && m.nakDur.Load() != 0 {
+			t.Fatalf("late messages must be NAKed without delay, got %v", time.Duration(m.nakDur.Load()))
+		}
+	}
+	if acked+naked != int64(len(msgs)) {
+		t.Fatalf("every message must be acked or handed back: acked=%d naked=%d", acked, naked)
+	}
+	if acked != repo.calls.Load() {
+		t.Fatalf("only processed messages may be acked: acked=%d processed=%d", acked, repo.calls.Load())
+	}
+	if naked == 0 {
+		t.Fatal("expected messages arriving after StopAccepting to be NAKed")
 	}
 }

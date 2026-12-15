@@ -157,7 +157,9 @@ func main() {
 	<-sigCtx.Done()
 
 	log.Info("Shutdown signal received")
-	consumerGroup.DrainAll()
+	consumerGroup.DrainAll(5 * time.Second)
+	// From here on no message can register itself, so waiting on inFlightWg cannot race with Add.
+	proc.StopAccepting()
 	metricsCollector.WorkersActive.Set(0)
 
 	waitDone := make(chan struct{})

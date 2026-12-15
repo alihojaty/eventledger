@@ -99,7 +99,13 @@ type PostgresRepository struct {
 	stopCh        chan struct{}
 	stopOnce      sync.Once
 	wg            sync.WaitGroup
+	// flushersDone is closed once every flusher goroutine has exited; requests still queued then
+	// can no longer be answered and must not wait forever.
+	flushersDone chan struct{}
 }
+
+// ErrRepositoryClosing is returned for deposits submitted while (or after) the repository closes.
+var ErrRepositoryClosing = errors.New("repository is closing")
 
 // NewPostgresRepository connects to PostgreSQL and applies database migrations exclusively via golang-migrate.
 func NewPostgresRepository(
@@ -124,11 +130,16 @@ func NewPostgresRepository(
 		batchObserver: obs,
 		batchCh:       make(chan *batchRequest, 4096),
 		stopCh:        make(chan struct{}),
+		flushersDone:  make(chan struct{}),
 	}
 	for i := 0; i < batchFlushers; i++ {
 		r.wg.Add(1)
 		go r.batchFlusherLoop()
 	}
+	go func() {
+		r.wg.Wait()
+		close(r.flushersDone)
+	}()
 	return r, nil
 }
 
@@ -139,6 +150,11 @@ func (r *PostgresRepository) SetBatchObserver(obs BatchMetricsObserver) {
 func (r *PostgresRepository) ProcessDeposit(ctx context.Context, event *domain.DepositEvent) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	select {
+	case <-r.stopCh:
+		return ErrRepositoryClosing
+	default:
 	}
 
 	req := &batchRequest{
@@ -152,10 +168,21 @@ func (r *PostgresRepository) ProcessDeposit(ctx context.Context, event *domain.D
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-r.stopCh:
-		return errors.New("repository is closing")
+		return ErrRepositoryClosing
 	}
 
-	return <-req.errCh
+	select {
+	case err := <-req.errCh:
+		return err
+	case <-r.flushersDone:
+		// The last flusher may have answered just before exiting.
+		select {
+		case err := <-req.errCh:
+			return err
+		default:
+			return ErrRepositoryClosing
+		}
+	}
 }
 
 // collectNextBatch serializes the batch-gathering window across flusher goroutines so one

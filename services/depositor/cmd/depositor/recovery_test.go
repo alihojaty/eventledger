@@ -143,7 +143,7 @@ func TestEndToEnd_CrashRecovery_ZeroDataLossAndZeroDoubleSpend(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 
-	group1.DrainAll()
+	group1.DrainAll(5 * time.Second)
 	wg1.Wait()
 	_, _ = realRepo.SettlePendingDeposits(ctx)
 
@@ -173,7 +173,7 @@ func TestEndToEnd_CrashRecovery_ZeroDataLossAndZeroDoubleSpend(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 
-	group2.DrainAll()
+	group2.DrainAll(5 * time.Second)
 	wg2.Wait()
 	_, _ = realRepo.SettlePendingDeposits(ctx)
 

@@ -55,6 +55,10 @@ type Processor struct {
 	workCtx       context.Context
 	inFlightWg    *sync.WaitGroup
 	inFlightCount atomic.Int64
+	// gateMu/closed make "register an in-flight message" and "stop accepting" mutually exclusive,
+	// so inFlightWg.Add never races with inFlightWg.Wait during shutdown.
+	gateMu        sync.Mutex
+	closed        bool
 	repo          repository.DepositRepository
 	broker        broker.Broker
 	retryInterval time.Duration
@@ -96,10 +100,35 @@ func (p *Processor) InFlightCount() int64 {
 	return p.inFlightCount.Load()
 }
 
-func (p *Processor) HandleMessage(workerID int, msg JetStreamMessage) {
-	startTime := time.Now()
+// begin registers an in-flight message unless the processor has stopped accepting work.
+func (p *Processor) begin() bool {
+	p.gateMu.Lock()
+	defer p.gateMu.Unlock()
+	if p.closed {
+		return false
+	}
 	p.inFlightWg.Add(1)
 	p.inFlightCount.Add(1)
+	return true
+}
+
+// StopAccepting makes every later message be returned to the stream immediately (NAK without
+// delay) so another replica processes it. After it returns, waiting on the in-flight WaitGroup is
+// safe: no new message can register itself.
+func (p *Processor) StopAccepting() {
+	p.gateMu.Lock()
+	p.closed = true
+	p.gateMu.Unlock()
+}
+
+func (p *Processor) HandleMessage(workerID int, msg JetStreamMessage) {
+	if !p.begin() {
+		// Delivered after shutdown began (e.g. still buffered in the client): hand it back now
+		// instead of letting it wait for the ack timeout.
+		_ = msg.NakWithDelay(0)
+		return
+	}
+	startTime := time.Now()
 	defer func() {
 		p.metrics.ObserveProcessingDuration(time.Since(startTime))
 		p.inFlightCount.Add(-1)

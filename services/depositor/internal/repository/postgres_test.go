@@ -418,3 +418,41 @@ func TestRunReconciliation_DetectsTamperingTheSummaryCheckMissed(t *testing.T) {
 		t.Fatalf("expected the stored discrepancy to show a difference of 150.5, got %s", details)
 	}
 }
+
+// Audit finding M1: deposits submitted while the repository closes return promptly with an error
+// (or their real result) instead of blocking forever on a request no flusher will answer.
+func TestProcessDeposit_DuringAndAfterCloseNeverHangs(t *testing.T) {
+	repo := setupTestRepo(t)
+	ctx := context.Background()
+
+	results := make(chan error, 300)
+	var started sync.WaitGroup
+	for i := 0; i < 300; i++ {
+		started.Add(1)
+		go func(i int) {
+			started.Done()
+			results <- repo.ProcessDeposit(ctx, &domain.DepositEvent{
+				EventID: fmt.Sprintf("evt-close-%d", i), UserID: 2, Currency: domain.CurrencyUSDT,
+				Amount: decimal.RequireFromString("1"), CreatedAt: time.Now().UTC(),
+			})
+		}(i)
+	}
+	started.Wait()
+	_ = repo.Close()
+
+	deadline := time.After(15 * time.Second)
+	for i := 0; i < 300; i++ {
+		select {
+		case err := <-results:
+			if err != nil && !errors.Is(err, ErrRepositoryClosing) {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		case <-deadline:
+			t.Fatalf("ProcessDeposit hung during Close (%d of 300 returned)", i)
+		}
+	}
+	if err := repo.ProcessDeposit(ctx, &domain.DepositEvent{EventID: "evt-after-close", UserID: 2,
+		Currency: domain.CurrencyUSDT, Amount: decimal.RequireFromString("1"), CreatedAt: time.Now().UTC()}); !errors.Is(err, ErrRepositoryClosing) {
+		t.Fatalf("after Close: expected ErrRepositoryClosing, got %v", err)
+	}
+}

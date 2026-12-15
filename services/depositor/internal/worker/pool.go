@@ -147,7 +147,9 @@ func (cg *ConsumerGroup) StopWorker(workerID int) error {
 	return nil
 }
 
-func (cg *ConsumerGroup) DrainAll() {
+// DrainAll stops fetching new messages and waits (up to timeout) until every consume context has
+// delivered its already-buffered messages, so no message callback starts after it returns.
+func (cg *ConsumerGroup) DrainAll(timeout time.Duration) {
 	cg.mu.Lock()
 	activeContexts := make([]jetstream.ConsumeContext, 0, len(cg.members))
 	for id, consumeCtx := range cg.members {
@@ -158,6 +160,17 @@ func (cg *ConsumerGroup) DrainAll() {
 
 	for _, consumeCtx := range activeContexts {
 		consumeCtx.Drain()
+	}
+
+	deadline := time.After(timeout)
+	for _, consumeCtx := range activeContexts {
+		select {
+		case <-consumeCtx.Closed():
+		case <-deadline:
+			cg.logger.Warn("Timed out waiting for consumers to drain; late messages will be NAKed",
+				zap.Duration("timeout", timeout))
+			return
+		}
 	}
 
 	cg.logger.Info("Message consumption stopped")

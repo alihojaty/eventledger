@@ -152,7 +152,7 @@ func TestChaos_DatabaseKilledMidStream_ZeroDataLoss(t *testing.T) {
 		t.Fatalf("failed to start consumer group: %v", err)
 	}
 	defer func() {
-		group.DrainAll()
+		group.DrainAll(5 * time.Second)
 		inFlightWg.Wait()
 	}()
 
@@ -505,7 +505,7 @@ func TestScale_EndToEnd_HighVolume_PostgresAndNATS(t *testing.T) {
 		t.Fatalf("failed to start consumer group: %v", err)
 	}
 	defer func() {
-		group.DrainAll()
+		group.DrainAll(5 * time.Second)
 		inFlightWg.Wait()
 		settlementWorker.StopAndFlush(ctx)
 	}()
