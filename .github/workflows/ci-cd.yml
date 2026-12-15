@@ -8,9 +8,17 @@ on:
   pull_request:
     branches: [ "main" ]
 
+# Least privilege for the GITHUB_TOKEN; jobs that push images widen it explicitly.
+permissions:
+  contents: read
+
+env:
+  GOLANGCI_LINT_VERSION: v2.15.0
+  GOVULNCHECK_VERSION: v1.9.0
+
 jobs:
   validate:
-    name: Lint and Test
+    name: Lint, Vulnerability Scan and Test
     runs-on: ubuntu-latest
 
     steps:
@@ -22,13 +30,35 @@ jobs:
         with:
           go-version: '1.26'
 
-      - name: Run Lint across modules
-        run: make lint
+      # vendor/ is gitignored; the lint step (-mod=vendor) and the Dockerfiles need it.
+      - name: Vendor workspace dependencies
+        run: go work vendor
 
+      - name: Install linters
+        run: |
+          go install "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@${GOLANGCI_LINT_VERSION}"
+          go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Run Lint across modules
+        run: |
+          # Fail instead of silently skipping when golangci-lint is missing.
+          command -v golangci-lint
+          make lint
+
+      - name: Scan dependencies for known vulnerabilities
+        run: |
+          for mod in pkg services/depositor services/publisher services/dashboard services/gateway; do
+            echo "--- govulncheck $mod ---"
+            (cd "$mod" && govulncheck ./...)
+          done
+
+      - name: Validate Prometheus rules and run alert tests
+        run: make rules-check
+
+      # Starts Postgres/NATS via compose and runs every test, including the integration tests
+      # against the disposable deposits_test database (see pkg/testenv).
       - name: Run Tests across modules
-        env:
-          DATABASE_URL: postgres://postgres:postgres@localhost:5432/deposits_db?sslmode=disable
-          NATS_URL: nats://localhost:4222
         run: make test
 
   build-and-push-images:
@@ -42,11 +72,20 @@ jobs:
 
     strategy:
       matrix:
-        service: [depositor, publisher]
+        service: [depositor, publisher, gateway, dashboard]
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+
+      # The Dockerfiles build with -mod=vendor and COPY vendor/.
+      - name: Vendor workspace dependencies
+        run: go work vendor
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
@@ -69,3 +108,6 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            GIT_REVISION=${{ github.sha }}
+            SERVICE_VERSION=${{ github.ref_name }}

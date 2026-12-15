@@ -7,3 +7,10 @@ dist/
 *.test
 *.out
 README.md
+# Never send local secrets (incl. the private CA key) or developer files to the build daemon.
+.secrets/
+.idea/
+.vscode/
+*.log
+*.tx
+**/coverage.out

@@ -3,25 +3,35 @@ stages:
   - quality
   - build
 
-before_script:
-  - export PATH=$PATH:/usr/local/go/bin:~/go/bin
-  - docker compose -f deploy/docker-compose.yml up -d postgres nats
-  - sleep 3
+variables:
+  GOLANGCI_LINT_VERSION: v2.15.0
+  GOVULNCHECK_VERSION: v1.9.0
 
+# Only PATH setup here. Infrastructure is started by the jobs that need it (previously every job,
+# including sonar and image builds, started the compose stack).
+default:
+  before_script:
+    - export PATH=$PATH:/usr/local/go/bin:~/go/bin
+
+# Full suite including the integration tests against the disposable deposits_test database.
+# `make test` starts and stops the compose stack itself; resource_group serializes it across
+# pipelines on the shared shell runner so two jobs never tear down each other's containers.
 test_job:
   stage: test
+  resource_group: compose-stack
   script:
     - make test
 
+# Unit tests with coverage. Integration tests skip here (no EVENTLEDGER_INTEGRATION), so this
+# job needs no infrastructure and cannot interfere with test_job.
 unit_tests:
   stage: test
   script:
-    - echo "Running Go Unit Tests with Race Detector across all workspace modules..."
-    - cd pkg && go test -v -race -coverprofile=coverage.out ./... && cd ..
-    - cd services/gateway && go test -v -race -coverprofile=coverage.out ./... && cd ../..
-    - cd services/publisher && go test -v -race -coverprofile=coverage.out ./internal/generator ./internal/healthmgr && cd ../..
-    - cd services/depositor && go test -v -race -coverprofile=coverage.out ./internal/worker && cd ../..
-    - cd services/dashboard && go test -v -race -coverprofile=coverage.out ./... && cd ../..
+    - |
+      for mod in pkg services/gateway services/publisher services/depositor services/dashboard; do
+        echo "--- Unit tests: $mod ---"
+        (cd "$mod" && go test -race -coverprofile=coverage.out ./...) || exit 1
+      done
   artifacts:
     paths:
       - pkg/coverage.out
@@ -31,6 +41,21 @@ unit_tests:
       - services/dashboard/coverage.out
     expire_in: 1 hour
 
+lint_and_vulncheck:
+  stage: test
+  script:
+    - go work vendor
+    - go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@${GOLANGCI_LINT_VERSION}
+    - go install golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}
+    - command -v golangci-lint
+    - make lint
+    - |
+      for mod in pkg services/depositor services/publisher services/dashboard services/gateway; do
+        echo "--- govulncheck $mod ---"
+        (cd "$mod" && govulncheck ./...) || exit 1
+      done
+    - make rules-check
+
 sonarqube_check:
   stage: quality
   needs: ["unit_tests"]
@@ -39,7 +64,7 @@ sonarqube_check:
 
 build_services:
   stage: build
-  needs: ["unit_tests"]
+  needs: ["unit_tests", "test_job", "lint_and_vulncheck"]
   parallel:
     matrix:
       - SERVICE: [dashboard, depositor, gateway, publisher]
@@ -47,4 +72,4 @@ build_services:
     - echo "Generating vendor directory from local Go cache..."
     - go work vendor
     - echo "Building Docker image for $SERVICE..."
-    - docker build -t eventledger/$SERVICE:$CI_COMMIT_SHORT_SHA -f services/$SERVICE/Dockerfile .
+    - docker build --build-arg GIT_REVISION=$CI_COMMIT_SHORT_SHA -t eventledger/$SERVICE:$CI_COMMIT_SHORT_SHA -f services/$SERVICE/Dockerfile .
