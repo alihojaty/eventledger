@@ -123,6 +123,7 @@ func main() {
 		}
 		dialOpts = append(dialOpts, grpc.WithTransportCredentials(creds))
 	} else {
+		log.Warn("MTLS_ENABLED=false: gRPC to the publisher is plaintext and unauthenticated (local development only)")
 		dialOpts = append(dialOpts, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	}
 

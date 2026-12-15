@@ -1,221 +1,134 @@
+// Package tlscfg builds TLS configurations from PEM files issued by the deployment's private CA
+// (see GenerateBundle / pkg/cmd/certgen).
+//
+// There is deliberately no fallback: earlier versions derived the CA private key from a seed that
+// was hardcoded in this repository, which let anyone mint valid client or server certificates.
+// Every TLS endpoint now requires explicit certificate files.
 package tlscfg
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
-	"crypto/x509/pkix"
-	"encoding/pem"
+	"errors"
 	"fmt"
-	"math/big"
-	"net"
 	"os"
-	"strings"
-	"time"
 
 	"google.golang.org/grpc/credentials"
 )
 
-// ServerTransportCredentials returns mTLS 1.3 gRPC server credentials for publisher.
-func ServerTransportCredentials(certFile, keyFile, caFile string) (credentials.TransportCredentials, error) {
-	if certFile != "" || keyFile != "" || caFile != "" {
-		if certFile == "" || keyFile == "" || caFile == "" {
-			return nil, fmt.Errorf("TLS_CERT_FILE, TLS_KEY_FILE, and TLS_CA_FILE must all be provided together")
+// PublisherServerName is the TLS server name the gateway expects from the publisher certificate.
+const PublisherServerName = "publisher"
+
+// ErrMissingFiles is returned when not all certificate files required for a TLS endpoint are set.
+var ErrMissingFiles = errors.New("TLS_CERT_FILE, TLS_KEY_FILE and TLS_CA_FILE must all be provided")
+
+func requireFiles(files ...string) error {
+	for _, f := range files {
+		if f == "" {
+			return ErrMissingFiles
 		}
-		return loadFileCredentials(certFile, keyFile, caFile, true)
 	}
-
-	caCert, caPriv, caPool, err := sharedOrDevCA()
-	if err != nil {
-		return nil, err
-	}
-
-	srvCert, err := issueLeafCert(caCert, caPriv, "publisher", true)
-	if err != nil {
-		return nil, err
-	}
-
-	tlsCfg := &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		Certificates: []tls.Certificate{srvCert},
-		ClientCAs:    caPool,
-		ClientAuth:   tls.RequireAndVerifyClientCert,
-	}
-	return credentials.NewTLS(tlsCfg), nil
+	return nil
 }
 
-// ClientTransportCredentials returns mTLS 1.3 gRPC client credentials for gateway.
-func ClientTransportCredentials(certFile, keyFile, caFile string) (credentials.TransportCredentials, error) {
-	if certFile != "" || keyFile != "" || caFile != "" {
-		if certFile == "" || keyFile == "" || caFile == "" {
-			return nil, fmt.Errorf("TLS_CERT_FILE, TLS_KEY_FILE, and TLS_CA_FILE must all be provided together")
-		}
-		return loadFileCredentials(certFile, keyFile, caFile, false)
-	}
-
-	caCert, caPriv, caPool, err := sharedOrDevCA()
+func loadCAPool(caFile string) (*x509.CertPool, error) {
+	caBytes, err := os.ReadFile(caFile) //nolint:gosec // path comes from operator configuration
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to read CA file: %w", err)
 	}
-
-	cliCert, err := issueLeafCert(caCert, caPriv, "gateway", false)
-	if err != nil {
-		return nil, err
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caBytes) {
+		return nil, fmt.Errorf("CA file %s contains no PEM certificate", caFile)
 	}
-
-	tlsCfg := &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		Certificates: []tls.Certificate{cliCert},
-		RootCAs:      caPool,
-		ServerName:   "publisher",
-	}
-	return credentials.NewTLS(tlsCfg), nil
+	return pool, nil
 }
 
-func loadFileCredentials(certFile, keyFile, caFile string, isServer bool) (credentials.TransportCredentials, error) {
+// MutualServerConfig returns a TLS 1.3 server config that only accepts clients presenting a
+// certificate (with the clientAuth extended key usage) issued by the CA in caFile.
+func MutualServerConfig(certFile, keyFile, caFile string) (*tls.Config, error) {
+	if err := requireFiles(certFile, keyFile, caFile); err != nil {
+		return nil, err
+	}
 	pair, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load x509 key pair: %w", err)
 	}
-	caBytes, err := os.ReadFile(caFile)
+	pool, err := loadCAPool(caFile)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read CA file: %w", err)
+		return nil, err
 	}
-	caPool := x509.NewCertPool()
-	if !caPool.AppendCertsFromPEM(caBytes) {
-		return nil, fmt.Errorf("failed to append CA certificate to pool")
-	}
-
-	if isServer {
-		return credentials.NewTLS(&tls.Config{
-			MinVersion:   tls.VersionTLS13,
-			Certificates: []tls.Certificate{pair},
-			ClientCAs:    caPool,
-			ClientAuth:   tls.RequireAndVerifyClientCert,
-		}), nil
-	}
-
-	return credentials.NewTLS(&tls.Config{
+	return &tls.Config{
 		MinVersion:   tls.VersionTLS13,
 		Certificates: []tls.Certificate{pair},
-		RootCAs:      caPool,
-		ServerName:   "publisher",
-	}), nil
+		ClientCAs:    pool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	}, nil
 }
 
-func resolveCASeed() ([]byte, error) {
-	if seedFile := strings.TrimSpace(os.Getenv("TLS_CA_SEED_FILE")); seedFile != "" {
-		b, err := os.ReadFile(seedFile)
-		if err != nil {
-			return nil, fmt.Errorf("reading TLS_CA_SEED_FILE: %w", err)
-		}
-		trimmed := strings.TrimSpace(string(b))
-		if trimmed == "" {
-			return nil, fmt.Errorf("TLS_CA_SEED_FILE %s is empty", seedFile)
-		}
-		sum := sha256.Sum256([]byte(trimmed))
-		return sum[:], nil
+// MutualClientConfig returns a TLS 1.3 client config presenting certFile/keyFile and trusting only
+// the CA in caFile, verifying that the server certificate is valid for serverName.
+func MutualClientConfig(certFile, keyFile, caFile, serverName string) (*tls.Config, error) {
+	if err := requireFiles(certFile, keyFile, caFile); err != nil {
+		return nil, err
 	}
-
-	if envSeed := strings.TrimSpace(os.Getenv("TLS_CA_SEED")); envSeed != "" {
-		sum := sha256.Sum256([]byte(envSeed))
-		return sum[:], nil
+	pair, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load x509 key pair: %w", err)
 	}
-
-	if strings.EqualFold(os.Getenv("TLS_REQUIRE_EXTERNAL_CERTS"), "true") {
-		return nil, fmt.Errorf("TLS_CERT_FILE/TLS_KEY_FILE/TLS_CA_FILE or TLS_CA_SEED_FILE is required when TLS_REQUIRE_EXTERNAL_CERTS=true")
+	pool, err := loadCAPool(caFile)
+	if err != nil {
+		return nil, err
 	}
-
-	// Fallback only for local unit tests / dev mode when no external cert files or secret seeds are configured
-	sum := sha256.Sum256([]byte("reliable-deposit-processor-internal-mtls-ca-v1"))
-	return sum[:], nil
+	return &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{pair},
+		RootCAs:      pool,
+		ServerName:   serverName,
+	}, nil
 }
 
-func sharedOrDevCA() (*x509.Certificate, ed25519.PrivateKey, *x509.CertPool, error) {
-	seed, err := resolveCASeed()
+// ServerTransportCredentials returns mTLS gRPC server credentials for the publisher.
+func ServerTransportCredentials(certFile, keyFile, caFile string) (credentials.TransportCredentials, error) {
+	cfg, err := MutualServerConfig(certFile, keyFile, caFile)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
-	caPriv := ed25519.NewKeyFromSeed(seed)
-	caPub := caPriv.Public().(ed25519.PublicKey)
-
-	tpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject: pkix.Name{
-			Organization: []string{"Reliable Deposit Processor"},
-			CommonName:   "DepositProcessor-Internal-Root-CA",
-		},
-		NotBefore:             time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC),
-		NotAfter:              time.Date(2035, 1, 1, 0, 0, 0, 0, time.UTC),
-		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
-		BasicConstraintsValid: true,
-		IsCA:                  true,
-	}
-
-	caDER, err := x509.CreateCertificate(nil, tpl, tpl, caPub, caPriv)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	caCert, err := x509.ParseCertificate(caDER)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-
-	pool := x509.NewCertPool()
-	pool.AddCert(caCert)
-	return caCert, caPriv, pool, nil
+	return credentials.NewTLS(cfg), nil
 }
 
-func issueLeafCert(caCert *x509.Certificate, caPriv ed25519.PrivateKey, cn string, isServer bool) (tls.Certificate, error) {
-	leafPub, leafPriv, err := ed25519.GenerateKey(rand.Reader)
+// ClientTransportCredentials returns mTLS gRPC client credentials for the gateway.
+func ClientTransportCredentials(certFile, keyFile, caFile string) (credentials.TransportCredentials, error) {
+	cfg, err := MutualClientConfig(certFile, keyFile, caFile, PublisherServerName)
 	if err != nil {
-		return tls.Certificate{}, err
+		return nil, err
 	}
+	return credentials.NewTLS(cfg), nil
+}
 
-	serial, err := rand.Int(rand.Reader, big.NewInt(1<<62))
+// HTTPSServerConfig returns a TLS config for a public HTTPS endpoint (no client certificates).
+func HTTPSServerConfig(certFile, keyFile string) (*tls.Config, error) {
+	if certFile == "" || keyFile == "" {
+		return nil, errors.New("both a certificate file and a key file are required for HTTPS")
+	}
+	pair, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
-		return tls.Certificate{}, err
+		return nil, fmt.Errorf("failed to load HTTPS key pair: %w", err)
 	}
+	return &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{pair},
+	}, nil
+}
 
-	tpl := &x509.Certificate{
-		SerialNumber: serial,
-		Subject: pkix.Name{
-			Organization: []string{"Reliable Deposit Processor"},
-			CommonName:   cn,
-		},
-		NotBefore: time.Now().Add(-1 * time.Hour),
-		NotAfter:  time.Now().Add(365 * 24 * time.Hour),
-		KeyUsage:  x509.KeyUsageDigitalSignature,
+// ClientTrustConfig returns a TLS client config that trusts the CA in caFile (used by internal
+// HTTPS clients such as the dashboard or the load generator).
+func ClientTrustConfig(caFile string) (*tls.Config, error) {
+	if caFile == "" {
+		return nil, errors.New("a CA file is required")
 	}
-
-	if isServer {
-		tpl.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
-		tpl.DNSNames = []string{
-			"publisher",
-			"tasks.publisher",
-			"deposit_publisher",
-			"tasks.deposit_publisher",
-			"localhost",
-			"bufnet",
-		}
-		tpl.IPAddresses = []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")}
-	} else {
-		tpl.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
-	}
-
-	leafDER, err := x509.CreateCertificate(rand.Reader, tpl, caCert, leafPub, caPriv)
+	pool, err := loadCAPool(caFile)
 	if err != nil {
-		return tls.Certificate{}, err
+		return nil, err
 	}
-
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER})
-	privBytes, err := x509.MarshalPKCS8PrivateKey(leafPriv)
-	if err != nil {
-		return tls.Certificate{}, err
-	}
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privBytes})
-
-	return tls.X509KeyPair(certPEM, keyPEM)
+	return &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool}, nil
 }

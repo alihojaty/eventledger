@@ -110,6 +110,8 @@ func main() {
 			log.Fatal("Failed to configure publisher mTLS credentials", zap.Error(err))
 		}
 		serverOpts = append(serverOpts, grpc.Creds(creds))
+	} else {
+		log.Warn("MTLS_ENABLED=false: the publisher gRPC port accepts plaintext, unauthenticated deposits (local development only)")
 	}
 
 	grpcSrv := grpc.NewServer(serverOpts...)

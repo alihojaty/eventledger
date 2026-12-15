@@ -36,6 +36,25 @@ secrets:
     external: true
   deposit_nats_dashboard_password:
     external: true
+  # Private CA bundle from `make certs` (pkg/cmd/certgen). The CA key is never deployed.
+  deposit_tls_ca_crt:
+    external: true
+  deposit_publisher_tls_crt:
+    external: true
+  deposit_publisher_tls_key:
+    external: true
+  deposit_gateway_client_tls_crt:
+    external: true
+  deposit_gateway_client_tls_key:
+    external: true
+  deposit_gateway_https_tls_crt:
+    external: true
+  deposit_gateway_https_tls_key:
+    external: true
+  deposit_postgres_tls_crt:
+    external: true
+  deposit_postgres_tls_key:
+    external: true
 
 services:
   postgres:
@@ -212,12 +231,26 @@ services:
     secrets:
       - source: deposit_nats_publisher_password
         target: nats_password
+      - source: deposit_tls_ca_crt
+        target: tls_ca_crt
+      - source: deposit_publisher_tls_crt
+        target: publisher_tls_crt
+      - source: deposit_publisher_tls_key
+        target: publisher_tls_key
+        uid: "10001"
+        gid: "10001"
+        mode: 0400
     stop_grace_period: 25s
     environment:
       IMAGE_TAG: ${IMAGE_TAG}
       NATS_URL: nats://nats:4222
       NATS_USER: publisher
       NATS_PASSWORD_FILE: /run/secrets/nats_password
+      # gRPC only accepts the gateway's client certificate issued by the private CA.
+      MTLS_ENABLED: "true"
+      TLS_CERT_FILE: /run/secrets/publisher_tls_crt
+      TLS_KEY_FILE: /run/secrets/publisher_tls_key
+      TLS_CA_FILE: /run/secrets/tls_ca_crt
       # The random deposit generator credits real balances; it is never available in this stack.
       ALLOW_SIMULATED_DEPOSITS: "false"
       PUBLISH_ENABLED: "false"
@@ -269,6 +302,15 @@ services:
     secrets:
       - source: deposit_api_key
         target: api_key
+      - source: deposit_tls_ca_crt
+        target: tls_ca_crt
+      - source: deposit_gateway_client_tls_crt
+        target: gateway_client_tls_crt
+      - source: deposit_gateway_client_tls_key
+        target: gateway_client_tls_key
+        uid: "10001"
+        gid: "10001"
+        mode: 0400
     stop_grace_period: 15s
     environment:
       IMAGE_TAG: ${IMAGE_TAG}
@@ -283,7 +325,11 @@ services:
       RATE_LIMIT_BURST: "50000"
       GRPC_MAX_ATTEMPTS: "3"
       GRPC_RETRY_BACKOFF: 50ms
-      MTLS_ENABLED: "false"
+      # mTLS 1.3 to the publisher with a client certificate from the private CA.
+      MTLS_ENABLED: "true"
+      TLS_CERT_FILE: /run/secrets/gateway_client_tls_crt
+      TLS_KEY_FILE: /run/secrets/gateway_client_tls_key
+      TLS_CA_FILE: /run/secrets/tls_ca_crt
       LOG_LEVEL: warn
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8081/healthz || exit 1"]

@@ -175,5 +175,8 @@ func (c *Config) validate() error {
 	if (c.NatsUser == "") != (c.NatsPassword == "") {
 		return fmt.Errorf("NATS_USER and NATS_PASSWORD(_FILE) must be configured together")
 	}
+	if c.MTLSEnabled && (c.TLSCertFile == "" || c.TLSKeyFile == "" || c.TLSCAFile == "") {
+		return fmt.Errorf("MTLS_ENABLED=true requires TLS_CERT_FILE, TLS_KEY_FILE and TLS_CA_FILE")
+	}
 	return nil
 }
