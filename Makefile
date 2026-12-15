@@ -7,12 +7,18 @@ GIT_SHA := $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo "devbuild")
 IMAGE_TAG ?= $(GIT_SHA)
 SERVICE_VERSION ?= 1.0.0
 SECRETS_DIR := .secrets
+# Each secret is generated locally with 256 bits of randomness by `make secrets` and becomes the Docker
+# secret deposit_<name>. No credential value is ever written into this repository.
+SECRET_NAMES := api_key postgres_password dashboard_admin_token nats_publisher_password nats_depositor_password nats_dashboard_password
+# SHA-256 of credentials that were once hardcoded in this Makefile (they remain in git history and are
+# therefore public). `make secrets` refuses to continue while any secret file still holds one of them.
+LEAKED_SECRET_SHA256 := 9b9ee3eb3aae5fc04b9afdd7a52b63540a068f65012cbac419be13e795bd7a5c d5a65849873b0bae1d020603f699c09597c7a784a3ccf0f8c6f6a666b5843228
 
 LDFLAGS := -s -w \
 	-X github.com/alihojaty/reliable-deposit-processor/pkg/metricsx.Revision=$(IMAGE_TAG) \
 	-X github.com/alihojaty/reliable-deposit-processor/pkg/metricsx.Version=$(SERVICE_VERSION)
 
-.PHONY: all build test lint tidy up down scale proto loadgen registry images deploy undeploy publisher-stats build-loadgen chaos-500k chaos-5m metrics-check
+.PHONY: all build test lint tidy up down scale proto loadgen registry images deploy undeploy secrets rotate-secrets publisher-stats build-loadgen chaos-500k chaos-5m metrics-check
 
 all: lint test build
 
@@ -47,33 +53,59 @@ images: registry
 	done
 	@echo "==> All images built and pushed with tag $(IMAGE_TAG)"
 
-deploy: registry
+secrets:
+	@mkdir -p $(SECRETS_DIR)
+	@chmod 700 $(SECRETS_DIR)
+	@sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; }; \
+	for name in $(SECRET_NAMES); do \
+	   file="$(SECRETS_DIR)/$$name"; \
+	   if [ ! -s "$$file" ]; then \
+	      ( umask 077; printf 'k%s' "$$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')" > "$$file" ); \
+	      echo "==> Generated random secret $$file"; \
+	   fi; \
+	   chmod 600 "$$file"; \
+	   sum="$$(tr -d '[:space:]' < "$$file" | sha256 | cut -d' ' -f1)"; \
+	   for leaked in $(LEAKED_SECRET_SHA256); do \
+	      if [ "$$sum" = "$$leaked" ]; then \
+	         echo "ERROR: $$file holds a credential that was previously hardcoded in this repository and is public."; \
+	         echo "       Rotate it with 'make rotate-secrets' before deploying."; \
+	         exit 1; \
+	      fi; \
+	   done; \
+	done
+
+# Replaces every secret with a new random value. Swarm cannot remove secrets that are in use, so the
+# stack must be removed first.
+rotate-secrets:
+	@if docker stack ls --format '{{.Name}}' 2>/dev/null | grep -qx '$(STACK_NAME)'; then \
+	   echo "ERROR: stack '$(STACK_NAME)' is deployed; run 'make undeploy' first."; \
+	   exit 1; \
+	fi
+	@for name in $(SECRET_NAMES); do \
+	   docker secret rm "deposit_$$name" >/dev/null 2>&1 || true; \
+	   rm -f "$(SECRETS_DIR)/$$name"; \
+	done
+	@$(MAKE) --no-print-directory secrets
+	@echo "==> All secrets rotated. NOTE: an existing Postgres data volume keeps its old superuser password:"
+	@echo "    run ALTER USER postgres PASSWORD '<value of $(SECRETS_DIR)/postgres_password>' on it, or remove the volume (deletes all data)."
+
+deploy: registry secrets
 	@echo "==> Ensuring Docker Swarm is initialized..."
 	@if [ "$$(docker info --format '{{.Swarm.LocalNodeState}}')" != "active" ]; then \
 	   docker swarm init >/dev/null 2>&1 || docker swarm init --advertise-addr 127.0.0.1; \
 	fi
 	@NODE_ID=$$(docker info --format '{{.Swarm.NodeID}}'); \
 	docker node update --label-add stateful=true "$$NODE_ID" >/dev/null
-	@mkdir -p $(SECRETS_DIR)
-	@if [ ! -s "$(SECRETS_DIR)/api_key" ]; then \
-	   printf "prod-swarm-api-key-9f8e7d6c5b4a" > "$(SECRETS_DIR)/api_key"; \
-	   chmod 600 "$(SECRETS_DIR)/api_key"; \
-	fi
-	@if [ ! -s "$(SECRETS_DIR)/postgres_password" ]; then \
-	   printf "prod-swarm-pg-pass-3a2b1c9d8e7f" > "$(SECRETS_DIR)/postgres_password"; \
-	   chmod 600 "$(SECRETS_DIR)/postgres_password"; \
-	fi
-	@if ! docker secret inspect deposit_api_key >/dev/null 2>&1; then \
-	   echo "==> Creating Docker secret: deposit_api_key"; \
-	   docker secret create deposit_api_key "$(SECRETS_DIR)/api_key" >/dev/null; \
-	fi
-	@if ! docker secret inspect deposit_postgres_password >/dev/null 2>&1; then \
-	   echo "==> Creating Docker secret: deposit_postgres_password"; \
-	   docker secret create deposit_postgres_password "$(SECRETS_DIR)/postgres_password" >/dev/null; \
-	fi
+	@for name in $(SECRET_NAMES); do \
+	   if ! docker secret inspect "deposit_$$name" >/dev/null 2>&1; then \
+	      echo "==> Creating Docker secret: deposit_$$name"; \
+	      docker secret create "deposit_$$name" "$(SECRETS_DIR)/$$name" >/dev/null || exit 1; \
+	   fi; \
+	done
 	@echo "==> Deploying stack '$(STACK_NAME)' with IMAGE_TAG=$(IMAGE_TAG)..."
 	REGISTRY=$(REGISTRY) IMAGE_TAG=$(IMAGE_TAG) docker stack deploy -c $(STACK_FILE) $(STACK_NAME)
 	@echo "==> Stack '$(STACK_NAME)' deployed. Use 'docker stack services $(STACK_NAME)' to check status."
+	@echo "==> Dashboard admin token for POST /api/login is in $(SECRETS_DIR)/dashboard_admin_token"
 
 undeploy:
 	docker stack rm $(STACK_NAME)

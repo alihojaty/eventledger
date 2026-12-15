@@ -26,6 +26,8 @@ This system implements the complete lifecycle of an exchange deposit transaction
 
 10. [Comprehensive Architectural Q&A (Tasks 3, 4, 5, 6, 7 & Prometheus)](#10-comprehensive-architectural-qa-tasks-3-4-5-6-7--prometheus)
 
+> **Security:** Secrets, dashboard login, NATS authentication and the ledger migration fixes are described in [`docs/security-hardening.md`](docs/security-hardening.md).
+
 ## 1. System Architecture & Two-Phase Ledger Data Flow
 
 > **Architecture Decision Record (ADR):** The decision to decouple deposit ingestion from balance settlement—along with its performance gains and eventual-consistency trade-offs—is documented in [`docs/adr/0001-decoupled-ingestion-and-periodic-batch-settlement.md`](docs/adr/0001-decoupled-ingestion-and-periodic-batch-settlement.md).
