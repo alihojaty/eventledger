@@ -1,72 +1,146 @@
-# Security Hardening: Critical Audit Fixes (C1–C5)
+# Security and Reliability Hardening (Audit Findings C1–C5, H1–H10)
 
-This document explains how to operate the fixes for the five critical audit findings. It covers secrets, dashboard login, NATS authentication and the ledger migrations.
+This document explains how to operate the fixes for the critical (C) and high-severity (H) audit findings.
 
-## Secrets (C2)
-
-`make secrets` creates every credential in `.secrets/` with 256 bits of randomness. Each file is mode `600` and the directory is mode `700`. `make deploy` runs it first and turns each file into the Docker secret `deposit_<name>`.
-
-| File in `.secrets/` | Used by |
-| --- | --- |
-| `api_key` | Gateway (`X-API-Key`), dashboard proxy, loadgen |
-| `postgres_password` | Postgres superuser, depositor, dashboard, postgres-exporter |
-| `dashboard_admin_token` | Dashboard `POST /api/login` |
-| `nats_publisher_password` / `nats_depositor_password` / `nats_dashboard_password` | Per-service NATS users |
-
-The API key and Postgres password that used to be hardcoded in the `Makefile` are public: they remain in git history. `make secrets` refuses to continue while any secret file still holds one of them.
-
-To rotate everything:
+## First deploy with this version
 
 ```bash
 make undeploy
 make rotate-secrets
+make images
+make deploy
 ```
 
-An existing Postgres data volume keeps its old superuser password. After rotating, either run `ALTER USER postgres PASSWORD '...'` with the new value or remove the volume, which deletes all data.
+1. **`make undeploy`**: Docker does not change the options of an existing overlay network, and the network is now encrypted and not attachable.
+2. **`make rotate-secrets`**: the old API key and Postgres password are public. This step also creates every new secret and the TLS bundle.
+3. **`make images`** and **`make deploy`**: `make deploy` runs `make db-roles`, which creates the least-privilege database roles and hands objects of an existing volume over to `deposit_app`.
 
-Rotating does not remove the old values from git history. Purging them requires rewriting history (for example with `git filter-repo`) and force-pushing every remote. Do that only after rotation, as a deliberate decision.
+An existing Postgres volume keeps its old superuser password. Run `ALTER USER postgres PASSWORD '...'` with the new value (over the socket inside the container), or start from an empty volume.
 
-## Dashboard login (C1)
+## Secrets and certificates (C2, H1)
 
-- Loading the page (`GET /`) no longer grants a session.
-- Mutating endpoints accept one of:
-  - a session from `POST /api/login` with body `{"token": "<dashboard_admin_token>"}`;
-  - the `X-API-Key` header.
-- Sessions are random per login, `HttpOnly`, `SameSite=Strict`, and expire after 8 hours.
-- Set `DASHBOARD_COOKIE_SECURE=true` when the dashboard is served over HTTPS.
-- `POST /api/logout` revokes the session.
-- Without `DASHBOARD_ADMIN_TOKEN(_FILE)`, login is disabled (fail closed). The dashboard refuses to start with a token shorter than 16 characters.
-- A DLQ replay must reference an existing DLQ message (`dlq_sequence`).
+`make secrets` creates each credential in `.secrets/` with 256 bits of randomness (files mode `600`, directory `700`). It refuses to continue while a file still holds one of the previously hardcoded values.
 
-`GET /api/stats` remains unauthenticated. This is audit finding M7 and is not covered here.
+| File in `.secrets/` | Used by |
+| --- | --- |
+| `api_key` | Gateway `X-API-Key`, dashboard proxy, loadgen |
+| `dashboard_admin_token` | Dashboard `POST /api/login` |
+| `postgres_password` | Postgres superuser (socket only, never over the network) |
+| `pg_app_password`, `pg_dashboard_password`, `pg_exporter_password`, `pg_backup_password` | Database roles (see below) |
+| `nats_publisher_password`, `nats_depositor_password`, `nats_dashboard_password` | Per-service NATS users |
+| `grafana_admin_password` | Grafana user `admin` |
 
-## NATS authentication and the simulated generator (C3)
+`make certs` (`go run ./pkg/cmd/certgen`) creates a private CA (ECDSA P-256) in `.secrets/tls/` with these leaf certificates:
 
-- The Swarm stack's NATS server (`deploy/nats/nats-server.conf`) requires a username and password for every client. Each service gets only the subjects it needs.
-- No user may publish or subscribe to `control.publisher`.
-- Services read `NATS_USER` together with `NATS_PASSWORD_FILE` or `NATS_PASSWORD`. Setting only one of the two is a startup error.
-- The overlay network is not attachable, and its traffic between Swarm nodes is IPsec-encrypted.
-  - Docker does not change the options of an existing network. Run `make undeploy` before the first deploy with this version.
-  - `make metrics-check` now runs inside the Prometheus task.
-- The random deposit generator credits real balances. It exists only when `ALLOW_SIMULATED_DEPOSITS=true` (default `false`, and `false` in `stack.yml`). Only the local `docker-compose.yml` enables it.
-- In dev Compose, Postgres, NATS and the dashboard bind to `127.0.0.1` only. Dev NATS still accepts anonymous clients.
+| Leaf certificate | Use |
+| --- | --- |
+| `publisher` | gRPC server (serverAuth only) |
+| `gateway-client` | gRPC client (clientAuth only) |
+| `gateway-https` | Public HTTPS |
+| `postgres` | Database server |
+
+- `ca.key` never becomes a Docker secret.
+- Set `GATEWAY_TLS_HOSTS=deposits.example.com` to add public names to the gateway certificate, or put a certificate from a public CA into the gateway secrets.
+- Leaf certificates are valid for 2 years and the CA for 5 years. `make rotate-secrets` regenerates everything.
+
+There is no longer any built-in or seed-derived CA. Earlier versions derived the CA key from a seed in this repository.
+
+The old API key and password remain in git history. Purging them requires rewriting history (for example with `git filter-repo`) and force-pushing every remote. Do that only after rotation, as a deliberate decision.
+
+## Public endpoints (C1, H2, H10)
+
+| Port | Service | Protection |
+| --- | --- | --- |
+| 8081 | Gateway | HTTPS only; `X-API-Key`. Rate limit 7500 req/s, burst 3000, per key and replica. Failed authentications per client IP above 10/s (burst 20) get 429; valid keys are never blocked. |
+| 8080 | Dashboard | Mutating endpoints need a session from `POST /api/login` (admin token) or `X-API-Key`. Sessions are `HttpOnly`, `SameSite=Strict` and last 8 hours. `GET /api/stats` is still unauthenticated (finding M7). |
+| 3030 | Grafana | Login required (`admin` / `grafana_admin_password`). No anonymous access and no sign-up. |
+
+- Prometheus and Alertmanager are no longer published; use Grafana. The lifecycle API (`/-/quit`, `/-/reload`) is disabled.
+- `GATEWAY_TRUSTED_PROXIES` (IPs/CIDRs) must list any reverse proxy whose `X-Forwarded-For` should be trusted. By default none is trusted.
+- Behind the Swarm ingress mesh every client appears with the ingress IP, so the per-IP failure throttle is effectively global. That is safe: valid keys still pass.
+- Set `DASHBOARD_COOKIE_SECURE=true` once the dashboard is served over HTTPS.
+
+## Internal transport (C3, H1, H6)
+
+- **Gateway → publisher:** gRPC over mTLS 1.3. The publisher only accepts client certificates issued by the private CA.
+- **NATS** (`deploy/nats/nats-server.conf`): every client authenticates, and each user may only use its own subjects. No user may touch `control.publisher`. The random deposit generator exists only with `ALLOW_SIMULATED_DEPOSITS=true` (local compose only).
+- **Postgres:** TCP connections must use TLS (`pg_hba.conf` has only `hostssl` lines), and clients use `sslmode=verify-full` against the private CA.
+- **Overlay network:** not attachable; traffic between Swarm nodes is IPsec-encrypted.
+
+## Database roles (H6)
+
+| Role | Rights |
+| --- | --- |
+| `deposit_app` | Owns the schema and runs migrations; used by the depositor. No superuser, create-database or create-role rights. |
+| `deposit_dashboard` | Read-only. May call `settle_pending_deposits()`, which is `SECURITY DEFINER`. |
+| `deposit_exporter` | `pg_monitor` plus `SELECT`; used by postgres-exporter. |
+| `deposit_backup` | `pg_read_all_data`; used by postgres-backup. |
+
+`deploy/postgres/10-init-roles.sh` runs automatically on a new volume and through `make db-roles` on existing ones. It is idempotent.
+
+Service containers run as uid/gid 10001, and every stack service has CPU and memory limits. Tune them to your hardware before load tests.
+
+## Idempotency (H3)
+
+- **At the edge:** the publisher binds every `Idempotency-Key` to the fingerprint of its first payload in the NATS KV bucket `DEPOSIT_IDEMPOTENCY`. The bucket is shared by all replicas and survives restarts; `IDEMPOTENCY_KEY_TTL` defaults to 24h.
+  - Reusing a key with a different payload returns **409** from any replica.
+  - If the store is unavailable, requests fail closed (503/504).
+- **In the ledger:** the depositor compares every duplicate `event_id` with the stored row. A different user, currency or amount is never credited and never acked as a plain duplicate. It goes to the DLQ as `IDEMPOTENCY_CONFLICT` and raises the `IdempotencyConflicts` alert.
+  - This also catches reuse after the KV TTL and messages published around the gateway.
+
+## Reconciliation and alerting (H4, H5)
+
+The depositor recomputes every wallet from `SUM(deposits.amount) WHERE is_settled` each `RECONCILIATION_INTERVAL` (default 1m; one run cluster-wide). It compares the result with `balances` and `ledger_settled_summary` and stores it in `ledger_reconciliation_runs`. The dashboard, Grafana and the alerts all read this table.
+
+```sql
+SELECT checked_at, discrepancy_count, summary_drift_count, discrepancies
+FROM ledger_reconciliation_runs ORDER BY id DESC LIMIT 5;
+```
+
+Alert rules are in `deploy/prometheus/rules/alert_rules.yml`; `make rules-check` validates them and runs their tests. Critical alerts:
+
+- `LedgerDiscrepancy`
+- `LedgerReconciliationStale` / `LedgerReconciliationMissing`
+- `SettlementStalled`
+- `GatewayHighErrorRate`
+- `NoReadyPublisher`
+- `DepositorDisconnectedFromNATS`
+
+Alertmanager has no notification integration configured, because destinations are organization-specific. Add a webhook, Slack, PagerDuty or email receiver in `deploy/alertmanager/alertmanager.yml`, keeping credentials in Docker secrets.
+
+## Durability (H7)
+
+- **Streams:** retention is bounded by age (`DEPOSITS` 7 days, `DEPOSITS_DLQ` 30 days).
+  - Total disk use is capped by JetStream's store limit; when it is reached, publishes fail instead of unconsumed deposits being deleted.
+  - Byte caps (`MaxBytes`) are deliberately not used: JetStream reserves them up front and refuses to create the stream if free disk is smaller.
+- **Backups:** `postgres-backup` runs `deploy/postgres/backup.sh` every 6 hours.
+  - It runs as `deposit_backup` over `verify-full` TLS.
+  - Each dump is checked with `pg_restore --list` before it is kept; retention is 7 days.
+  - The container becomes unhealthy (and restarts) after 12 hours without a good backup.
+  - `make backup-now` takes a backup immediately.
+  - Restore:
+    ```bash
+    pg_restore --clean --if-exists --no-owner -d deposits_db <dump>
+    ```
+
+Still operator work (not solvable inside a single-node stack):
+
+- Copy dumps off-host.
+- Test restores regularly.
+- Add WAL archiving / PITR, Postgres replication and a 3-node NATS cluster with stream replicas.
+
+## Tests (H8, H9)
+
+- Integration tests TRUNCATE tables and delete streams. They run only with `EVENTLEDGER_INTEGRATION=1` and an explicit `EVENTLEDGER_TEST_DATABASE_URL` (database name ending in `_test`) and `EVENTLEDGER_TEST_NATS_URL`.
+- `make test` provides these against the compose stack's `deposits_test` database.
+- CI enforces golangci-lint, govulncheck, the rule tests and the full test suite.
+- CI builds all four images after `go work vendor`.
 
 ## Ledger migrations (C4, C5)
 
-- **`000002`** backfills deposits written by the legacy synchronous depositor as `is_settled = TRUE`, because those deposits were already credited. It also drops the column default.
-  - A legacy writer still running during a rolling upgrade now fails with `NOT NULL` and NAKs. Its message is then redelivered to an upgraded replica instead of being credited twice.
-- **`000003`** widens `balances.balance` and `ledger_settled_summary.settled_amount` to `NUMERIC(78, 18)`. Large deposits can no longer overflow a wallet and halt settlement for everyone.
-  - The change is catalog-only, with no table rewrite.
-  - It also drops the `is_settled` default on databases that already applied the original `000002`.
-- A database that already ran the original `000002` on top of legacy data may already be double-credited. Check it against the source of truth:
+- **`000002`:** backfills legacy deposits as settled and drops the `is_settled` default. A legacy writer during a rolling upgrade fails instead of double-crediting.
+- **`000003`:** widens the balance columns to `NUMERIC(78, 18)`.
+- **`000004`:** makes settlement `SECURITY DEFINER`.
+- **`000005`:** adds the independent reconciliation.
 
-```sql
-WITH expected AS (
-  SELECT user_id, currency, SUM(amount) AS amount
-  FROM deposits WHERE is_settled GROUP BY user_id, currency
-)
-SELECT COALESCE(e.user_id, b.user_id) AS user_id, COALESCE(e.currency, b.currency) AS currency,
-       COALESCE(e.amount, 0) AS expected, COALESCE(b.balance, 0) AS actual
-FROM expected e FULL JOIN balances b USING (user_id, currency)
-WHERE COALESCE(e.amount, 0) IS DISTINCT FROM COALESCE(b.balance, 0);
-```
+A database that ran the original `000002` on top of legacy data may already be double-credited. The first reconciliation run reports it as a discrepancy.

@@ -26,7 +26,7 @@ This system implements the complete lifecycle of an exchange deposit transaction
 
 10. [Comprehensive Architectural Q&A (Tasks 3, 4, 5, 6, 7 & Prometheus)](#10-comprehensive-architectural-qa-tasks-3-4-5-6-7--prometheus)
 
-> **Security:** Secrets, dashboard login, NATS authentication and the ledger migration fixes are described in [`docs/security-hardening.md`](docs/security-hardening.md).
+> **Security & reliability hardening:** Secrets, TLS/mTLS, dashboard and Grafana login, NATS authentication, least-privilege database roles, durable idempotency, independent reconciliation, alerting and backups are described in [`docs/security-hardening.md`](docs/security-hardening.md).
 
 ## 1. System Architecture & Two-Phase Ledger Data Flow
 
