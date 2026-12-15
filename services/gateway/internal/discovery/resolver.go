@@ -103,6 +103,9 @@ type swarmDNSResolver struct {
 	mu          sync.Mutex
 	knownIPs    map[string]time.Time
 	lastResolve time.Time
+
+	// lookupHost defaults to net.DefaultResolver.LookupHost (replaceable in tests).
+	lookupHost func(ctx context.Context, host string) ([]string, error)
 }
 
 func (r *swarmDNSResolver) ResolveNow(_ resolver.ResolveNowOptions) {
@@ -137,17 +140,28 @@ func (r *swarmDNSResolver) loop() {
 	}
 }
 
-func (r *swarmDNSResolver) lookupCandidateIPs() ([]string, error) {
+// lookupCandidateIPs returns the publisher task IPs. authoritative is false when the per-task
+// record (tasks.<host>) failed and the plain service name was used instead: in Swarm that name can
+// resolve to the service VIP, which must not be mixed into a set of individual task IPs.
+func (r *swarmDNSResolver) lookupCandidateIPs() (ips []string, authoritative bool, err error) {
 	lookupCtx, cancel := context.WithTimeout(r.ctx, 1500*time.Millisecond)
 	defer cancel()
 
-	if !strings.HasPrefix(r.host, "tasks.") && r.host != "localhost" && net.ParseIP(r.host) == nil {
-		if ips, err := net.DefaultResolver.LookupHost(lookupCtx, "tasks."+r.host); err == nil && len(ips) > 0 {
-			return ips, nil
-		}
+	lookup := r.lookupHost
+	if lookup == nil {
+		lookup = net.DefaultResolver.LookupHost
 	}
 
-	return net.DefaultResolver.LookupHost(lookupCtx, r.host)
+	if !strings.HasPrefix(r.host, "tasks.") && r.host != "localhost" && net.ParseIP(r.host) == nil {
+		if ips, err := lookup(lookupCtx, "tasks."+r.host); err == nil && len(ips) > 0 {
+			return ips, true, nil
+		}
+		ips, err := lookup(lookupCtx, r.host)
+		return ips, false, err
+	}
+
+	ips, err = lookup(lookupCtx, r.host)
+	return ips, true, err
 }
 
 func (r *swarmDNSResolver) resolve(force bool) {
@@ -160,10 +174,18 @@ func (r *swarmDNSResolver) resolve(force bool) {
 	r.mu.Unlock()
 
 	now := time.Now()
-	ips, err := r.lookupCandidateIPs()
+	ips, authoritative, err := r.lookupCandidateIPs()
 
 	r.mu.Lock()
-	if err == nil && len(ips) > 0 {
+	switch {
+	case err == nil && len(ips) > 0 && !authoritative && len(r.knownIPs) > 0:
+		// tasks.<host> failed transiently: keep the known task IPs rather than mixing in the
+		// address of the plain service name (a VIP in Swarm's default endpoint mode).
+		if r.logger != nil {
+			r.logger.Debug("Per-task DNS record unavailable; retaining last known task IPs",
+				zap.String("host", r.host))
+		}
+	case err == nil && len(ips) > 0:
 		for _, ip := range ips {
 			r.knownIPs[ip] = now
 		}
@@ -174,7 +196,7 @@ func (r *swarmDNSResolver) resolve(force bool) {
 				delete(r.knownIPs, ip)
 			}
 		}
-	} else if err != nil && r.logger != nil {
+	case err != nil && r.logger != nil:
 		r.logger.Debug("Transient DNS lookup failure in swarmdns resolver; retaining last known IPs",
 			zap.String("host", r.host),
 			zap.Error(err),
