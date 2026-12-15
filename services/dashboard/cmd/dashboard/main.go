@@ -268,13 +268,17 @@ func resolveDatabaseURL() (string, error) {
 		port := getEnv("DB_PORT", "5432")
 		user := getEnv("DB_USER", "postgres")
 		name := getEnv("DB_NAME", "deposits_db")
-		sslMode := getEnv("DB_SSLMODE", "disable")
+		query := url.Values{}
+		query.Set("sslmode", getEnv("DB_SSLMODE", "disable"))
+		if rootCert := os.Getenv("DB_SSLROOTCERT"); rootCert != "" {
+			query.Set("sslrootcert", rootCert)
+		}
 		u := &url.URL{
 			Scheme:   "postgres",
 			User:     url.UserPassword(user, dbPass),
 			Host:     fmt.Sprintf("%s:%s", host, port),
 			Path:     name,
-			RawQuery: "sslmode=" + url.QueryEscape(sslMode),
+			RawQuery: query.Encode(),
 		}
 		return u.String(), nil
 	}

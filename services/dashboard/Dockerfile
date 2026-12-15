@@ -25,9 +25,12 @@ RUN CGO_ENABLED=0 GOOS=linux go build -mod=vendor -buildvcs=false \
 
 FROM alpine:3.20
 RUN apk add --no-cache ca-certificates tzdata wget
+# Run as an unprivileged user (uid/gid 10001); Docker secrets with private keys are mounted for it.
+RUN addgroup -S -g 10001 app && adduser -S -D -H -u 10001 -G app app
 
 WORKDIR /app
 COPY --from=builder /app/dashboard /app/dashboard
 
 EXPOSE 8080 9090
+USER 10001:10001
 ENTRYPOINT ["/app/dashboard"]

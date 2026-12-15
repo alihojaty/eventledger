@@ -20,6 +20,7 @@ type Config struct {
 	DBUser           string `env:"DB_USER" envDefault:"postgres"`
 	DBName           string `env:"DB_NAME" envDefault:"deposits_db"`
 	DBSSLMode        string `env:"DB_SSLMODE" envDefault:"disable"`
+	DBSSLRootCert    string `env:"DB_SSLROOTCERT"` // CA for sslmode=verify-full
 	PostgresPassword string `env:"POSTGRES_PASSWORD"`
 	PostgresPassFile string `env:"POSTGRES_PASSWORD_FILE"`
 	MigrationsPath   string `env:"MIGRATIONS_PATH" envDefault:"file://migrations"`
@@ -129,12 +130,17 @@ func (c *Config) resolveSecrets() error {
 	c.NatsPassword = strings.TrimSpace(c.NatsPassword)
 
 	if c.DatabaseURL == "" && c.PostgresPassword != "" {
+		query := url.Values{}
+		query.Set("sslmode", c.DBSSLMode)
+		if c.DBSSLRootCert != "" {
+			query.Set("sslrootcert", c.DBSSLRootCert)
+		}
 		u := &url.URL{
 			Scheme:   "postgres",
 			User:     url.UserPassword(c.DBUser, c.PostgresPassword),
 			Host:     fmt.Sprintf("%s:%d", c.DBHost, c.DBPort),
 			Path:     c.DBName,
-			RawQuery: "sslmode=" + url.QueryEscape(c.DBSSLMode),
+			RawQuery: query.Encode(),
 		}
 		c.DatabaseURL = u.String()
 	} else if c.DatabaseURL != "" && c.PostgresPassword != "" {

@@ -17,10 +17,19 @@ volumes:
   prometheus_data:
 
 configs:
+  # Config objects are immutable; the image tag in each name lets every deploy ship a new version.
   nats_conf:
-    # Config objects are immutable; the image tag in the name lets each deploy ship a new version.
     name: deposit_nats_conf_${IMAGE_TAG:?IMAGE_TAG is required}
     file: ./nats/nats-server.conf
+  postgres_hba:
+    name: deposit_postgres_hba_${IMAGE_TAG:?IMAGE_TAG is required}
+    file: ./postgres/pg_hba.conf
+  postgres_init_roles:
+    name: deposit_postgres_init_roles_${IMAGE_TAG:?IMAGE_TAG is required}
+    file: ./postgres/10-init-roles.sh
+  postgres_exporter_queries:
+    name: deposit_postgres_exporter_queries_${IMAGE_TAG:?IMAGE_TAG is required}
+    file: ./prometheus/postgres_exporter_queries.yml
 
 # All secrets are generated with random values by `make secrets` (see Makefile).
 secrets:
@@ -55,6 +64,15 @@ secrets:
     external: true
   deposit_postgres_tls_key:
     external: true
+  # Least-privilege database roles (deploy/postgres/10-init-roles.sh).
+  deposit_pg_app_password:
+    external: true
+  deposit_pg_dashboard_password:
+    external: true
+  deposit_pg_exporter_password:
+    external: true
+  deposit_pg_backup_password:
+    external: true
 
 services:
   postgres:
@@ -77,13 +95,48 @@ services:
       - "max_wal_size=2GB"
       - "-c"
       - "checkpoint_completion_target=0.9"
+      # TCP clients must use TLS (pg_hba.conf only has hostssl lines) and verify this certificate.
+      - "-c"
+      - "ssl=on"
+      - "-c"
+      - "ssl_cert_file=/run/secrets/postgres_tls_crt"
+      - "-c"
+      - "ssl_key_file=/run/secrets/postgres_tls_key"
+      - "-c"
+      - "ssl_min_protocol_version=TLSv1.2"
+      - "-c"
+      - "hba_file=/etc/postgresql/pg_hba.conf"
+      - "-c"
+      - "password_encryption=scram-sha-256"
     networks:
       - deposit_overlay
     volumes:
       - postgres_data:/var/lib/postgresql
+    configs:
+      - source: postgres_hba
+        target: /etc/postgresql/pg_hba.conf
+      # Runs on the first start of an empty volume; `make db-roles` runs it on existing volumes.
+      - source: postgres_init_roles
+        target: /docker-entrypoint-initdb.d/10-init-roles.sh
+        mode: 0555
     secrets:
       - source: deposit_postgres_password
         target: postgres_password
+      - source: deposit_postgres_tls_crt
+        target: postgres_tls_crt
+      - source: deposit_postgres_tls_key
+        target: postgres_tls_key
+        uid: "70"
+        gid: "70"
+        mode: 0600
+      - source: deposit_pg_app_password
+        target: pg_app_password
+      - source: deposit_pg_dashboard_password
+        target: pg_dashboard_password
+      - source: deposit_pg_exporter_password
+        target: pg_exporter_password
+      - source: deposit_pg_backup_password
+        target: pg_backup_password
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
@@ -96,6 +149,12 @@ services:
       start_period: 10s
     deploy:
       replicas: 1
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2G
+        reservations:
+          memory: 1G
       placement:
         constraints:
           - node.role == manager
@@ -152,6 +211,12 @@ services:
       start_period: 5s
     deploy:
       replicas: 1
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+        reservations:
+          memory: 256M
       placement:
         constraints:
           - node.role == manager
@@ -179,8 +244,10 @@ services:
     networks:
       - deposit_overlay
     secrets:
-      - source: deposit_postgres_password
-        target: postgres_password
+      - source: deposit_pg_app_password
+        target: pg_app_password
+      - source: deposit_tls_ca_crt
+        target: tls_ca_crt
       - source: deposit_nats_depositor_password
         target: nats_password
     stop_grace_period: 25s
@@ -188,10 +255,12 @@ services:
       IMAGE_TAG: ${IMAGE_TAG}
       DB_HOST: postgres
       DB_PORT: "5432"
-      DB_USER: postgres
+      # Schema owner without superuser rights; runs the migrations.
+      DB_USER: deposit_app
       DB_NAME: deposits_db
-      DB_SSLMODE: disable
-      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      DB_SSLMODE: verify-full
+      DB_SSLROOTCERT: /run/secrets/tls_ca_crt
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg_app_password
       MIGRATIONS_PATH: file:///app/migrations
       NATS_URL: nats://nats:4222
       NATS_USER: depositor
@@ -204,6 +273,12 @@ services:
       LOG_LEVEL: warn
     deploy:
       replicas: 4
+      resources:
+        limits:
+          cpus: "1.5"
+          memory: 512M
+        reservations:
+          memory: 128M
       endpoint_mode: dnsrr
       restart_policy:
         condition: any
@@ -270,6 +345,12 @@ services:
       start_period: 5s
     deploy:
       replicas: 3
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 256M
+        reservations:
+          memory: 64M
       endpoint_mode: dnsrr
       restart_policy:
         condition: any
@@ -356,6 +437,12 @@ services:
       start_period: 5s
     deploy:
       replicas: 4
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 256M
+        reservations:
+          memory: 64M
       restart_policy:
         condition: any
         delay: 3s
@@ -387,8 +474,8 @@ services:
     secrets:
       - source: deposit_api_key
         target: api_key
-      - source: deposit_postgres_password
-        target: postgres_password
+      - source: deposit_pg_dashboard_password
+        target: pg_dashboard_password
       - source: deposit_dashboard_admin_token
         target: dashboard_admin_token
       - source: deposit_nats_dashboard_password
@@ -400,10 +487,12 @@ services:
       IMAGE_TAG: ${IMAGE_TAG}
       DB_HOST: postgres
       DB_PORT: "5432"
-      DB_USER: postgres
+      # Read-only role; settlement is triggered through a SECURITY DEFINER function.
+      DB_USER: deposit_dashboard
       DB_NAME: deposits_db
-      DB_SSLMODE: disable
-      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      DB_SSLMODE: verify-full
+      DB_SSLROOTCERT: /run/secrets/tls_ca_crt
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg_dashboard_password
       NATS_URL: nats://nats:4222
       NATS_USER: dashboard
       NATS_PASSWORD_FILE: /run/secrets/nats_password
@@ -423,6 +512,12 @@ services:
       start_period: 5s
     deploy:
       replicas: 1
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+        reservations:
+          memory: 64M
       restart_policy:
         condition: any
         delay: 3s
@@ -455,6 +550,12 @@ services:
       - deposit_overlay
     deploy:
       replicas: 1
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 128M
+        reservations:
+          memory: 32M
       restart_policy:
         condition: any
         delay: 3s
@@ -468,16 +569,25 @@ services:
     networks:
       - deposit_overlay
     secrets:
-      - source: deposit_postgres_password
-        target: postgres_password
-    volumes:
-      - ./prometheus/postgres_exporter_queries.yml:/etc/postgres_exporter/queries.yml:ro
+      - source: deposit_pg_exporter_password
+        target: pg_exporter_password
+      - source: deposit_tls_ca_crt
+        target: tls_ca_crt
+    configs:
+      - source: postgres_exporter_queries
+        target: /etc/postgres_exporter/queries.yml
     environment:
-      DATA_SOURCE_URI: "postgres:5432/deposits_db?sslmode=disable"
-      DATA_SOURCE_USER: "postgres"
-      DATA_SOURCE_PASS_FILE: "/run/secrets/postgres_password"
+      DATA_SOURCE_URI: "postgres:5432/deposits_db?sslmode=verify-full&sslrootcert=/run/secrets/tls_ca_crt"
+      DATA_SOURCE_USER: "deposit_exporter"
+      DATA_SOURCE_PASS_FILE: "/run/secrets/pg_exporter_password"
     deploy:
       replicas: 1
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 128M
+        reservations:
+          memory: 32M
       restart_policy:
         condition: any
         delay: 3s
@@ -511,6 +621,12 @@ services:
       start_period: 5s
     deploy:
       replicas: 1
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+        reservations:
+          memory: 256M
       placement:
         constraints:
           - node.role == manager
@@ -540,6 +656,12 @@ services:
       GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: "/var/lib/grafana/dashboards/deposit-overview.json"
     deploy:
       replicas: 1
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512M
+        reservations:
+          memory: 128M
       restart_policy:
         condition: any
         delay: 3s

@@ -25,6 +25,8 @@ RUN CGO_ENABLED=0 GOOS=linux go build -mod=vendor -buildvcs=false \
 
 FROM alpine:3.20
 RUN apk add --no-cache ca-certificates tzdata wget
+# Run as an unprivileged user (uid/gid 10001); Docker secrets with private keys are mounted for it.
+RUN addgroup -S -g 10001 app && adduser -S -D -H -u 10001 -G app app
 COPY --from=builder /app/publisher /app/publisher
 
 EXPOSE 50051 8090 9090
@@ -32,4 +34,5 @@ EXPOSE 50051 8090 9090
 HEALTHCHECK --interval=2s --timeout=1s --retries=2 --start-period=10s \
   CMD wget -qO- http://127.0.0.1:8090/livez >/dev/null 2>&1 || exit 1
 
+USER 10001:10001
 ENTRYPOINT ["/app/publisher"]

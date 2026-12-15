@@ -9,7 +9,8 @@ SERVICE_VERSION ?= 1.0.0
 SECRETS_DIR := .secrets
 # Each secret is generated locally with 256 bits of randomness by `make secrets` and becomes the Docker
 # secret deposit_<name>. No credential value is ever written into this repository.
-SECRET_NAMES := api_key postgres_password dashboard_admin_token nats_publisher_password nats_depositor_password nats_dashboard_password
+SECRET_NAMES := api_key postgres_password dashboard_admin_token nats_publisher_password nats_depositor_password nats_dashboard_password \
+	pg_app_password pg_dashboard_password pg_exporter_password pg_backup_password
 # SHA-256 of credentials that were once hardcoded in this Makefile (they remain in git history and are
 # therefore public). `make secrets` refuses to continue while any secret file still holds one of them.
 LEAKED_SECRET_SHA256 := 9b9ee3eb3aae5fc04b9afdd7a52b63540a068f65012cbac419be13e795bd7a5c d5a65849873b0bae1d020603f699c09597c7a784a3ccf0f8c6f6a666b5843228
@@ -28,7 +29,7 @@ LDFLAGS := -s -w \
 	-X github.com/alihojaty/reliable-deposit-processor/pkg/metricsx.Revision=$(IMAGE_TAG) \
 	-X github.com/alihojaty/reliable-deposit-processor/pkg/metricsx.Version=$(SERVICE_VERSION)
 
-.PHONY: all build test lint tidy up down scale proto loadgen registry images deploy undeploy secrets certs rotate-secrets publisher-stats build-loadgen chaos-500k chaos-5m metrics-check
+.PHONY: all build test lint tidy up down scale proto loadgen registry images deploy db-roles undeploy secrets certs rotate-secrets publisher-stats build-loadgen chaos-500k chaos-5m metrics-check
 
 all: lint test build
 
@@ -129,8 +130,22 @@ deploy: registry secrets certs
 	done
 	@echo "==> Deploying stack '$(STACK_NAME)' with IMAGE_TAG=$(IMAGE_TAG)..."
 	REGISTRY=$(REGISTRY) IMAGE_TAG=$(IMAGE_TAG) docker stack deploy -c $(STACK_FILE) $(STACK_NAME)
+	@$(MAKE) --no-print-directory db-roles
 	@echo "==> Stack '$(STACK_NAME)' deployed. Use 'docker stack services $(STACK_NAME)' to check status."
 	@echo "==> Dashboard admin token for POST /api/login is in $(SECRETS_DIR)/dashboard_admin_token"
+
+# Creates/updates the least-privilege database roles inside the running Postgres task and hands
+# objects of volumes created before these roles existed over to deposit_app. Idempotent.
+db-roles:
+	@echo "==> Waiting for a healthy Postgres task to configure database roles..."
+	@cid=""; \
+	for i in $$(seq 1 90); do \
+	   cid="$$(docker ps -qf "name=$(STACK_NAME)_postgres" --filter health=healthy | head -n 1)"; \
+	   [ -n "$$cid" ] && break; \
+	   sleep 2; \
+	done; \
+	if [ -z "$$cid" ]; then echo "ERROR: no healthy Postgres task for stack '$(STACK_NAME)'"; exit 1; fi; \
+	docker exec "$$cid" sh /docker-entrypoint-initdb.d/10-init-roles.sh
 
 undeploy:
 	docker stack rm $(STACK_NAME)

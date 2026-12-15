@@ -135,3 +135,20 @@ func TestLoad_NATSCredentialsMustBePaired(t *testing.T) {
 		t.Fatalf("expected an error when NATS_PASSWORD is set without a user")
 	}
 }
+
+func TestLoad_DatabaseURLWithVerifyFullTLS(t *testing.T) {
+	os.Clearenv()
+	t.Setenv("DB_USER", "deposit_app")
+	t.Setenv("POSTGRES_PASSWORD", "app-pass")
+	t.Setenv("DB_SSLMODE", "verify-full")
+	t.Setenv("DB_SSLROOTCERT", "/run/secrets/tls_ca_crt")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := "postgres://deposit_app:app-pass@postgres:5432/deposits_db?sslmode=verify-full&sslrootcert=%2Frun%2Fsecrets%2Ftls_ca_crt"
+	if cfg.DatabaseURL != want {
+		t.Errorf("DatabaseURL = %q, want %q", cfg.DatabaseURL, want)
+	}
+}
