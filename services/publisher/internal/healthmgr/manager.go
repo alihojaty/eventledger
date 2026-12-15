@@ -114,29 +114,40 @@ func (m *Manager) AttachMetrics(pm *metrics.PublisherMetrics) {
 
 // SetNATSConnected updates the unified health state based on NATS connectivity.
 // If the instance is already draining (SIGTERM) or forced unhealthy, it stays StateUnhealthy.
+//
+// The draining check and the transition happen under m.mu: otherwise a NATS monitor tick that read
+// draining=false just before SIGTERM could flip the state back to SERVING after SetDraining.
 func (m *Manager) SetNATSConnected(connected bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	m.natsConnected.Store(connected)
 
 	if m.forceUnhealthy || m.draining.Load() {
-		m.transitionTo(StateUnhealthy)
+		m.transitionLocked(StateUnhealthy)
 		return
 	}
 
 	if connected {
-		m.transitionTo(StateHealthy)
+		m.transitionLocked(StateHealthy)
 	} else {
-		m.transitionTo(StateDegradedNATS)
+		m.transitionLocked(StateDegradedNATS)
 	}
 }
 
 // SetDraining transitions the unified health state to StateUnhealthy upon SIGTERM.
-// Both HTTP (/livez, /readyz) and gRPC health immediately become unhealthy.
+// Both HTTP (/livez, /readyz) and gRPC health immediately become unhealthy, permanently.
 func (m *Manager) SetDraining() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	m.draining.Store(true)
-	m.transitionTo(StateUnhealthy)
+	m.transitionLocked(StateUnhealthy)
 }
 
-func (m *Manager) transitionTo(next StateCode) {
+// transitionLocked changes the state and notifies watchers in order. m.mu must be held, which also
+// guarantees that watchers never receive two transitions out of order.
+func (m *Manager) transitionLocked(next StateCode) {
 	prev := StateCode(m.state.Swap(int32(next)))
 	if prev == next {
 		return
@@ -151,7 +162,6 @@ func (m *Manager) transitionTo(next StateCode) {
 		zap.Bool("http_ready", m.isReadyState(next)),
 	)
 
-	m.mu.Lock()
 	for _, ch := range m.watchers {
 		select {
 		case ch <- grpcStatus:
@@ -166,7 +176,6 @@ func (m *Manager) transitionTo(next StateCode) {
 			}
 		}
 	}
-	m.mu.Unlock()
 }
 
 func (m *Manager) CurrentState() StateCode {

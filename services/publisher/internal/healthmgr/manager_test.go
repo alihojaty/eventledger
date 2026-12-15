@@ -70,3 +70,40 @@ func assertGRPCStatus(t *testing.T, mgr *Manager, ctx context.Context, want grpc
 		t.Fatalf("expected gRPC status %v, got %v", want, resp.GetStatus())
 	}
 }
+
+// Audit finding M2: a NATS monitor tick racing with SIGTERM must never flip the state back to
+// SERVING after SetDraining has returned.
+func TestManager_DrainingCannotBeUndoneByConcurrentNATSUpdates(t *testing.T) {
+	for round := 0; round < 200; round++ {
+		m := NewManager("race-test", false, zap.NewNop())
+		m.SetNATSConnected(true)
+
+		stop := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					m.SetNATSConnected(true)
+				}
+			}
+		}()
+
+		m.SetDraining()
+		for i := 0; i < 50; i++ {
+			if st := m.CurrentState(); st != StateUnhealthy {
+				close(stop)
+				<-done
+				t.Fatalf("round %d: state flipped back to %s after SetDraining", round, st)
+			}
+		}
+		close(stop)
+		<-done
+		if st := m.CurrentState(); st != StateUnhealthy {
+			t.Fatalf("round %d: final state %s, want NOT_SERVING_UNHEALTHY", round, st)
+		}
+	}
+}
