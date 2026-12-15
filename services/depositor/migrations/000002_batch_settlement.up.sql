@@ -1,5 +1,17 @@
+-- Rows written before this migration were credited to `balances` by the legacy depositor in the
+-- same statement that inserted them. They MUST be backfilled as already settled; marking them
+-- FALSE would make settle_pending_deposits() credit every historical deposit a second time.
+-- ADD COLUMN with a constant default is metadata-only on PostgreSQL 11+ (no table rewrite), and
+-- existing rows keep reading TRUE even after the default is dropped below.
 ALTER TABLE deposits
-    ADD COLUMN IF NOT EXISTS is_settled BOOLEAN NOT NULL DEFAULT FALSE;
+    ADD COLUMN IF NOT EXISTS is_settled BOOLEAN NOT NULL DEFAULT TRUE;
+
+-- No default for new rows: every writer must state is_settled explicitly. A legacy depositor that
+-- is still running during a rolling upgrade (and credits balances itself) now fails with a
+-- NOT NULL violation and NAKs, so its message is redelivered to an upgraded replica instead of
+-- being credited twice.
+ALTER TABLE deposits
+    ALTER COLUMN is_settled DROP DEFAULT;
 
 DROP INDEX IF EXISTS idx_deposits_processed_at_desc;
 
